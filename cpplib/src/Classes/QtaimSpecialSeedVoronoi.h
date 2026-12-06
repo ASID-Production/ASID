@@ -40,10 +40,14 @@ inline repartition_detail::Tessellation cutSpecialSeedOrbits(const IndependentBa
         for(size_t i=0;i<nuclei.size();++i)
             owners.push_back(center_index.image(operations[op],SurfaceIndex(i),[](auto,auto){return true;}).vertex);
         for(size_t i=0;i<count;++i) {
-            const auto mapped=seed_index.image(operations[op],SurfaceIndex(i),[&](auto candidate,auto) {
-                return seeds.owners[candidate]==owners[seeds.owners[i]];
-            });
-            table.push_back(mapped.vertex);
+            try {
+                const auto mapped=seed_index.image(operations[op],SurfaceIndex(i),[&](auto candidate,auto) {
+                    return seeds.owners[candidate]==owners[seeds.owners[i]];
+                });
+                table.push_back(mapped.vertex);
+            } catch (const symmetric_shared_detail::AmbiguousPeriodicImage&) {
+                throw CoincidentSeedImages();
+            }
         }
     },"qtaim.symmetric.seed-orbits");
     std::vector<SurfaceIndex> representative(count,invalid_surface_index);

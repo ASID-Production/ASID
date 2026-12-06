@@ -235,9 +235,6 @@ inline Selection select(const FusingBasins& state,const Candidates& candidates,c
     result.pairs.erase(std::unique(result.pairs.begin(),result.pairs.end(),[](auto a,auto b){return a.a==b.a&&a.b==b.b&&a.shift==b.shift;}),result.pairs.end());return result;
 }
 
-inline bool touches(const FusingBasins& s,SurfaceIndex i,const InterfaceKey& key) {
-    for(auto r:s.vertices[i].source_neighbors){r=s.resolve(r);if(s.vertices[r.vertex].memberships.size()==2&&s.key(r.vertex)==key)return true;}return false;
-}
 inline SurfaceIndex weld(FusingBasins& s,const Pair& p) {
     const auto left=s.vertices[p.a],right=s.vertices[p.b];FusionVertex v;
     v.position=(left.position+right.position+translation(s.cell,p.shift))*.5;v.spacing=std::min(left.spacing,right.spacing);v.correction.mode=CorrectionMode::MeshNormal;
@@ -542,14 +539,19 @@ template<class Field> FusionResult fuseSurfaces(FusingBasins& state,const Field&
             // A fresh search after this full optimization is mandatory before
             // declaring global stop, including all newly inserted vertices.
             if(!candidates.build(state,options))return finish(FusionStatus::CandidateLimit);
-            const auto retry=fusion_detail::select(state,candidates,options);const auto frontier=fusion_detail::front(state,retry);
-            bool possible=false;for(const auto& p:retry.pairs)if(!std::binary_search(state.seeded_interfaces.begin(),state.seeded_interfaces.end(),p.key)||
-                fusion_detail::touches(state,p.a,p.key)||fusion_detail::touches(state,p.b,p.key)){
-                    const bool already_tried=std::any_of(selection.pairs.begin(),selection.pairs.end(),[&](const auto& old){return old.a==p.a&&old.b==p.b&&old.shift==p.shift;});
-                    if(!already_tried){possible=true;break;}}
-            for(auto p:frontier)possible|=retry.distances[p.vertex]<=options.cutoff*options.cutoff/4&&
-                (p.vertex>=selection.distances.size()||selection.distances[p.vertex]>options.cutoff*options.cutoff/4);
-            if(!possible&&!report.splits)return finish(FusionStatus::Completed);
+            const auto retry=fusion_detail::select(state,candidates,options);
+            if (!report.splits) {
+                if (retry.pairs.empty() && retry.refinement.empty() && fusion_detail::front(state,retry).empty())
+                    return finish(FusionStatus::Completed);
+                // Use the same topology and projection checks as the next wave
+                // on the post-motion geometry. Failed candidates alone do not
+                // justify another iteration.
+                auto trial=state;
+                FusionIteration preview;
+                fusion_detail::wave(trial,retry,options,preview);
+                if(!preview.any_surface_merge && !preview.splits)
+                    return finish(FusionStatus::Completed);
+            }
         }
     }return finish(FusionStatus::IterationLimit);
 }

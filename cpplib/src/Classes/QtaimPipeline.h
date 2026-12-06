@@ -265,12 +265,14 @@ inline CrystalBasinResult calculateCrystalBasinsImpl(const geometry::Cell<double
     relax.active_probes_after_alpha_zero=true;
     relax.track_active_probe_rollback=false;
     std::vector<SurfacePoint> active;
+    std::optional<SymmetricActiveProbes> symmetric_probes;
     std::mt19937_64 rng(43);
     bool reduce=false;
     if constexpr(Symmetric)reduce=!orbits.hasSpecialPositions();
     if constexpr(Symmetric) if(reduce) {
-        relax.active_probe_correction=SymmetricActiveProbes(cell,centers,orbits,options.h1,
+        symmetric_probes.emplace(cell,centers,orbits,options.h1,
             1+(fresh_count-1)/orbits.multiplicity,43,pool);
+        relax.active_probe_correction=std::ref(*symmetric_probes);
     }
     if(!relax.active_probe_correction)relax.active_probe_correction=[&](const IndependentBasins& current,std::span<SurfacePoint> next,std::span<SurfacePoint>) {
         const size_t previous=active.size();
@@ -323,6 +325,7 @@ inline CrystalBasinResult calculateCrystalBasinsImpl(const geometry::Cell<double
         representatives.emplace(std::move(state));
         state=expandSymmetricIndependentBasins(*representatives,centers,orbits);
     }
+    if (symmetric_probes) symmetric_probes->appendActiveOrbits(active);
     const auto inset=seedInset(state,cell,std::move(active),fresh_count,pool);
     RepartitionReport report;
     bool symmetric_stage3=false;
@@ -355,8 +358,8 @@ inline CrystalBasinResult calculateCrystalBasinsImpl(const geometry::Cell<double
                 symmetric_stage3=true;
                 return {std::move(geometry),std::move(moved.steps),moved.converged,0.,false,false};
             };
-            if(reduce)return symmetric_handoff(state,inset);
             try {
+                if(reduce)return symmetric_handoff(state,inset);
                 auto reference=initializeSpecialPositionShells(fractional,cell,atoms,centers,orbits,sampling,pool,initial);
                 const auto symmetric_seeds=symmetrizeSpecialSeedShells(state,std::move(reference),cell,centers,orbits,pool);
                 const auto symmetric_inset=seedInset(symmetric_seeds,cell,{},fresh_count,pool);

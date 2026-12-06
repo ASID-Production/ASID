@@ -49,6 +49,10 @@ public:
         }
     }
 
+    void appendActiveOrbits(std::vector<SurfacePoint>& output) const {
+        for (const auto& probe : active_) appendOrbit(probe, output);
+    }
+
     IndependentActiveProbeReport operator()(const IndependentBasins& state,std::span<SurfacePoint> next,
         std::span<SurfacePoint> void_movement) {
         const size_t retained=active_.size();
@@ -139,9 +143,9 @@ private:
         for(size_t i=0;i<orbits_.images.size();++i) {
             const auto& image=orbits_.images[i];
             const auto atom=centers_.at(image.representative).atom;
-            const auto found=std::lower_bound(shells.begin(),shells.end(),atom,
-                [](const auto& shell,StableAtomId id){return shell.atom<id;});
-            if(found==shells.end()||found->atom!=atom)
+            const auto found=std::find_if(shells.begin(),shells.end(),
+                [atom](const auto& shell){return shell.atom==atom;});
+            if(found==shells.end())
                 throw std::invalid_argument("QTAIM: missing symmetric probe shell");
             const size_t representative=found-shells.begin();
             const auto center=centers_[i].position;

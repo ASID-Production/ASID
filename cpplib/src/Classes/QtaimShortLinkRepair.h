@@ -642,10 +642,8 @@ inline void flipDiagonals(SharedRepairMesh& mesh,const ShortLinkRepairOptions& o
         if(left.interface!=right.interface)continue;
         const auto a=left.vertices[l.side],b=left.vertices[(l.side+1)%3],c=left.vertices[(l.side+2)%3];
         const auto e=right.vertices[r.side],f=right.vertices[(r.side+1)%3];
-        auto d=right.vertices[(r.side+2)%3];
-        const auto rebase=subtractShift(b.shift,e.shift);
-        if(e.vertex!=b.vertex||f.vertex!=a.vertex||add(f.shift,rebase)!=a.shift)continue;
-        d.shift=add(d.shift,rebase);
+        const auto d=right.vertices[(r.side+2)%3];
+        if(e!=b || f!=a)continue;
         if(c.vertex==d.vertex)continue;
         const auto diagonal=key(c,d);
         if(edgeLengthSquared(mesh,diagonal)<options.cutoff*options.cutoff)continue;

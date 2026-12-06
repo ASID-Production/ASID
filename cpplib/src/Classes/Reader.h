@@ -137,7 +137,8 @@ namespace cpplib {
 
                 // Validation against specification boundaries
                 if (atom.n_knots == 0 || atom.n_knots > RadialSpline::SIZE) {
-                    throw std::runtime_error("Specification violated: N_KNOTS > 576 for atom ID " + std::to_string(atom.element));
+                    throw std::runtime_error("N_KNOTS must be in [1, " + std::to_string(RadialSpline::SIZE) +
+                        "] for atom ID " + std::to_string(atom.element));
                 }
                 if (atom.element < 1 || atom.element > max_element) {
                     throw std::runtime_error("Invalid element_no: " + std::to_string(atom.element) + " (expected 1-" + std::to_string(max_element) + ")");

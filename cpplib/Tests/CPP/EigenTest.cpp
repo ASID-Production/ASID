@@ -1,5 +1,28 @@
 #include "gtest/gtest.h"
 #include "../../src/Classes/Geometry.h"
+
+TEST(EigenTest, PreservesTheSignsOfAnIsolatedSmallBlock) {
+    cpplib::geometry::Matrix<double> hessian;
+    hessian.El(0,0) = 1.;
+    hessian.El(1,2) = hessian.El(2,1) = 1e-17;
+    const auto eigen = hessian.EigenvaluesAndVectors();
+    EXPECT_DOUBLE_EQ(eigen.values[0], 1.);
+    EXPECT_DOUBLE_EQ(eigen.values[1], 1e-17);
+    EXPECT_DOUBLE_EQ(eigen.values[2], -1e-17);
+}
+
+TEST(EigenTest, InversionIsScaleIndependentAndRejectsSingularMatrices) {
+    using cpplib::geometry::Matrix;
+    for (double scale : {1e-150, 1e-5, 1., 1e150}) {
+        const Matrix<double> matrix(scale);
+        const auto product = matrix * matrix.Invert();
+        EXPECT_DOUBLE_EQ(product.El(0,0), 1.);
+        EXPECT_DOUBLE_EQ(product.El(1,1), 1.);
+        EXPECT_DOUBLE_EQ(product.El(2,2), 1.);
+    }
+    const Matrix<double> zero;
+    EXPECT_THROW((void)zero.Invert(), std::domain_error);
+}
 #include <random>
 using cpplib::geometry::Matrix;
 namespace {

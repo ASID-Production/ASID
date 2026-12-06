@@ -296,16 +296,25 @@ inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundM
 
 inline void compactMesh(SharedRepairMesh& mesh,std::vector<PeriodicVertexRef>* mapping) {
     std::vector<SurfaceIndex> index(mesh.positions.size(),invalid_surface_index);
-    for(const auto& t:mesh.triangles)for(auto ref:t.vertices)index[ref.vertex]=0;
+    for(const auto& t:mesh.triangles)for(auto ref:t.vertices)index[ref.vertex]=1;
+    for (const auto& contact : mesh.contacts)
+        for (auto vertex : {contact.a, contact.b})
+            if (index[vertex] == invalid_surface_index) index[vertex] = 0;
+    auto old_memberships = std::move(mesh.memberships);
+    mesh.memberships.clear();
+    mesh.memberships.reserve(old_memberships.size());
     size_t next=0;
     for(size_t i=0;i<index.size();++i)if(index[i]!=invalid_surface_index) {
+        const bool contact_only = index[i] == 0;
         index[i]=static_cast<SurfaceIndex>(next);
         mesh.positions[next++]=mesh.positions[i];
+        if (contact_only && i < old_memberships.size())
+            mesh.memberships.push_back(std::move(old_memberships[i]));
+        else
+            mesh.memberships.emplace_back();
     }
     mesh.positions.resize(next);
     if(mapping)for(auto& r:*mapping)r.vertex=index[r.vertex];
-    mesh.memberships.clear();
-    mesh.memberships.resize(next);
     for(auto& t:mesh.triangles)for(auto& r:t.vertices) {
         r.vertex=index[r.vertex];
         auto& owners=mesh.memberships[r.vertex];
@@ -313,9 +322,6 @@ inline void compactMesh(SharedRepairMesh& mesh,std::vector<PeriodicVertexRef>* m
         owners.push_back({t.interface.b,subtractShift(t.interface.shift,r.shift)});
     }
     for(auto& owners:mesh.memberships)sortUnique(owners);
-    std::erase_if(mesh.contacts,[&](EdgeKey edge){
-        return index[edge.a]==invalid_surface_index||index[edge.b]==invalid_surface_index;
-    });
     for(auto& edge:mesh.contacts){edge.a=index[edge.a];edge.b=index[edge.b];}
     sortUnique(mesh.contacts);
     std::vector<EdgeKey> backed;

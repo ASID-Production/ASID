@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gtest/gtest.h"
+#include <map>
 #include "../../src/Classes/QtaimInitialization.h"
 using namespace cpplib;using namespace cpplib::qtaim;
 namespace {
@@ -7,6 +8,23 @@ double gridArea(const std::vector<SurfacePoint>& p){SurfacePoint sum;for(size_t 
 void checkGridFace(const std::vector<SurfacePoint>& boundary,double hm){regular_grid::Options o;o.hm=hm;const auto face=regular_grid::build(boundary,o);double area=0;
     for(const auto& t:face.triangles)area+=SurfacePoint::Vector(face.points[t[1]]-face.points[t[0]],face.points[t[2]]-face.points[t[0]]).r()/2;
     EXPECT_NEAR(area,gridArea(boundary),1e-9);EXPECT_EQ(face.boundary_vertices,boundary.size());for(size_t i=0;i<boundary.size();++i)EXPECT_EQ(face.points[i],boundary[i]);
+    std::map<std::pair<size_t,size_t>,std::array<size_t,2>> incidence;
+    for (const auto& t : face.triangles)
+        for (size_t i = 0; i < 3; ++i) {
+            const size_t a=t[i], b=t[(i+1)%3];
+            ++incidence[std::minmax(a,b)][a<b ? 0 : 1];
+        }
+    for (size_t a = 0; a < boundary.size(); ++a) {
+        const auto b=(a+1)%boundary.size();
+        const auto edge=std::minmax(a,b);
+        const auto uses=incidence[edge];
+        EXPECT_EQ(uses[0]+uses[1],1u);
+        incidence.erase(edge);
+    }
+    for (const auto& [edge,uses] : incidence) {
+        EXPECT_EQ(uses[0],1u);
+        EXPECT_EQ(uses[1],1u);
+    }
 }
 }
 TEST(QtaimRegularGridTest, DefaultHmHeArePointFiveAndRegularGridIsDefault){SamplingConfig c;EXPECT_EQ(c.hm,.5);EXPECT_EQ(c.he,.5);EXPECT_EQ(c.bulk_spacing,0);EXPECT_EQ(c.method,InitialMeshingMethod::RegularGrid);}

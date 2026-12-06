@@ -139,6 +139,7 @@ class WorkerPool {
     mutable bool stopping_=false;
     mutable uint64_t generation_=0;
     mutable size_t pending_=0;
+    mutable size_t active_workers_=0;
     mutable void* job_=nullptr;
     mutable void (*execute_)(void*,size_t)=nullptr;
     mutable std::vector<std::unique_ptr<WorkerWorkspace>> workspaces_;
@@ -156,7 +157,9 @@ class WorkerPool {
         for(;;) {
             ready_.wait(lock,[&]{return stopping_ || generation_!=seen;});
             if(stopping_) return;
-            seen=generation_;auto fn=execute_;void* context=job_;lock.unlock();
+            seen=generation_;
+            if(index>=active_workers_) continue;
+            auto fn=execute_;void* context=job_;lock.unlock();
             {ActiveGuard guard(this);fn(context,index);}
             lock.lock();if(--pending_==0) done_.notify_one();
         }
@@ -257,8 +260,8 @@ public:
             else {
                 std::unique_lock lock(control_);
                 job_=&job;execute_=[](void* p,size_t worker){static_cast<Job*>(p)->run(worker);};
-                pending_=n_threads_;++generation_;ready_.notify_all();
-                done_.wait(lock,[&]{return pending_==0;});job_=nullptr;execute_=nullptr;
+                pending_=active_workers_=active;++generation_;ready_.notify_all();
+                done_.wait(lock,[&]{return pending_==0;});job_=nullptr;execute_=nullptr;active_workers_=0;
             }
             failure=job.error;
         } catch(...) {failure=std::current_exception();}

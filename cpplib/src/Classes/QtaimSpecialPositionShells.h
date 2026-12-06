@@ -28,7 +28,11 @@ inline IndependentBasins initializeSpecialPositionShells(
     const auto& ops=orbits.operations;
     using relaxation_detail::cross;
     using relaxation_detail::dot;
-    for(size_t atom=0;atom<ids.size();++atom)if(orbits.selected[atom]) {
+    std::vector<size_t> selected;
+    for (size_t atom = 0; atom < ids.size(); ++atom)
+        if (orbits.selected[atom]) selected.push_back(atom);
+    std::sort(selected.begin(), selected.end(), [&](auto a, auto b) { return ids[a] < ids[b]; });
+    for(size_t atom : selected) {
         const auto nucleus=centers[atom].position;
         const auto& raw=pipeline.context.cells[atom];
         if(!raw.active||raw.topo.face.size()<4)
@@ -37,7 +41,10 @@ inline IndependentBasins initializeSpecialPositionShells(
         std::vector<Sector> sectors;
         double longest=0.;
         for(size_t f=0;f<raw.topo.face.size();++f) {
-            const auto face=repartition_detail::faceVertices(raw,raw.topo.face.data()[f]);
+            const auto& polygon = raw.topo.face.data()[f];
+            if (polygon._pad & 1)
+                throw std::invalid_argument("QTAIM: unclipped seed face in symmetric shell");
+            const auto face=repartition_detail::faceVertices(raw,polygon);
             SurfacePoint center{};
             for(const auto& p:face)center+=p/double(face.size());
             for(size_t k=0;k<face.size();++k) {
@@ -76,7 +83,7 @@ inline IndependentBasins initializeSpecialPositionShells(
                         return (p-q).rSq()<1e-20;
                     });
                     if(existing!=points.end())return SurfaceIndex(existing-points.begin());
-                    if(points.size()-first>=sampling.max_vertices)
+                    if(points.size()>=sampling.max_vertices)
                         throw std::length_error("QTAIM: symmetric shell exceeds the vertex budget");
                     points.push_back(p);
                     return independent_detail::index(points.size()-1);

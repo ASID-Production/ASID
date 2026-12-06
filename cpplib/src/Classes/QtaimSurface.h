@@ -424,12 +424,24 @@ public:
         return id;
     }
     void setPointBasins(std::vector<std::vector<BasinImage>> basins) {
-        ensureOpen();if(!basins.empty()&&basins.size()!=positions_.size())throw std::invalid_argument("QTAIM: membership size mismatch");topology_->point_basins=std::move(basins);
+        ensureOpen();
+        if(!basins.empty()&&basins.size()!=positions_.size())throw std::invalid_argument("QTAIM: membership size mismatch");
+        for (auto& images : basins) {
+            std::sort(images.begin(), images.end());
+            images.erase(std::unique(images.begin(), images.end()), images.end());
+        }
+        topology_->point_basins=std::move(basins);
     }
     void setSkeleton(std::shared_ptr<const SurfaceSkeleton> skeleton,
                      std::vector<LineSampling> samples, uint64_t generation=1) {
         ensureOpen();
-        topology_->skeleton=std::move(skeleton);
+        topology_->skeleton=skeleton ? std::make_shared<const SurfaceSkeleton>(*skeleton) : nullptr;
+        topology_->line_samples=std::move(samples);
+        topology_->generation=generation;
+    }
+    void reuseSkeleton(const SurfaceState& state, std::vector<LineSampling> samples, uint64_t generation) {
+        ensureOpen();
+        topology_->skeleton=state.topology()->skeleton;
         topology_->line_samples=std::move(samples);
         topology_->generation=generation;
     }

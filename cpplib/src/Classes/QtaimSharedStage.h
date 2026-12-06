@@ -341,7 +341,13 @@ MotionResult advanceSharedBasins(SharedRepairMesh& mesh,std::span<const BasinCen
                         const auto plane=independent_detail::plane(top,shells.positions(),copy,scratch);
                         if(!plane.valid){++invalid[i];return;}
                         if(stage==0) {
-                            const FieldCache base{point,field(point),true};
+                            const auto value = field(point);
+                            if (!relaxation_detail::finite(value)) {
+                                ++evaluations[i];
+                                ++invalid[i];
+                                return;
+                            }
+                            const FieldCache base{point,value,true};
                             Proposal trial;
                             trial.candidate=base;
                             trial.trust=correction[i].trust;
@@ -421,7 +427,8 @@ SharedStageResult optimizeSharedBasins(SharedRepairMesh mesh,std::span<const Bas
     const auto repair_start=options.measure_timing?Clock::now():Clock::time_point{};
     ShortLinkRepairOptions repair_options{.01*options.spacing};
     auto repaired=repairShortMeshLinks(mesh,repair_options,centers);
-    const bool used_closed_repair=!auditShortLinkMesh(repaired.mesh,false).edges.empty();
+    const auto audit = auditShortLinkMesh(repaired.mesh);
+    const bool used_closed_repair = !audit.edges.empty() || !audit.fans.empty();
     if(used_closed_repair) {
         JunctionQemOptions collapse_options{options.spacing};
         collapse_options.short_only=true;
@@ -435,7 +442,8 @@ SharedStageResult optimizeSharedBasins(SharedRepairMesh mesh,std::span<const Bas
         repaired.report.merged_vertices=collapse.short_collapses;
         repaired.report.collapsed_triangles=collapsed_triangles;
         repaired.report.merge_seconds=collapse.short_seconds;
-        if(!auditShortLinkMesh(repaired.mesh,false).edges.empty())
+        const auto final_audit = auditShortLinkMesh(repaired.mesh);
+        if(!final_audit.edges.empty() || !final_audit.fans.empty())
             throw std::runtime_error("QTAIM: closed short-link repair failed");
     }
     const double repair_seconds=options.measure_timing?std::chrono::duration<double>(Clock::now()-repair_start).count():0.;

@@ -340,12 +340,21 @@ namespace cpplib::cluster_detail {
 			auto atom_s = atoms_01.size();
 
 
-			//geometry::SpatialGrid<FloatingPointType> sg;
-			//sg.build(atoms_01.points, cell, 6.0);
-			//auto bonds = sg.get_bonds(false);
-
-
-			geometry::SG<FloatingPointType> sg(cell, true, 6.0);
+			std::array<bool, Distances::MAX_TYPE + 1> seen{};
+			std::vector<AtomTypeBase> elements;
+			for (const auto type : atoms_01.types) {
+				if (type <= 0 || static_cast<size_t>(type) > Distances::MAX_TYPE)
+					throw std::invalid_argument("Cluster: atom type outside the distance table");
+				if (!seen[type]) {
+					seen[type] = true;
+					elements.push_back(type);
+				}
+			}
+			FloatingPointType cutoff = 6.0;
+			for (size_t i = 0; i < elements.size(); ++i)
+				for (size_t j = 0; j <= i; ++j)
+					cutoff = std::max(cutoff, dist.maxDistance(elements[i], elements[j]));
+			geometry::SG<FloatingPointType> sg(cell, true, cutoff);
 			sg.updateOnlyPoints(atoms_01.points);
 			auto bonds = sg.findAllContacts();
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <atomic>
 #include <iterator>
 #include <optional>
 #include <queue>
@@ -216,7 +217,8 @@ struct InitialShellMesh {
 };
 
 inline InitialShellMesh triangulateCell(const voronoi::VoronoiCell& source,
-    const SurfacePoint& shift,const SamplingConfig& config,size_t atoms,std::pmr::memory_resource* memory) {
+    const SurfacePoint& shift,const SamplingConfig& config,size_t atoms,std::pmr::memory_resource* memory,
+    std::atomic_size_t* total_points=nullptr) {
     const auto& raw=source.topo;
     if(!source.active||raw.face.size()<4) throw std::invalid_argument("incomplete Voronoi cell");
     InitialShellMesh mesh;
@@ -224,6 +226,8 @@ inline InitialShellMesh triangulateCell(const voronoi::VoronoiCell& source,
     const double corner_spacing=std::max(config.min_spacing,config.he*(1-config.endpoint_bias)/derivative);
     auto add=[&](const SurfacePoint& point,double spacing) {
         if(mesh.points.size()>=config.max_vertices) throw std::length_error("shell vertex budget exceeded");
+        if(total_points && total_points->fetch_add(1,std::memory_order_relaxed)>=config.max_vertices)
+            throw std::length_error("global vertex budget exceeded");
         const auto id=index(mesh.points.size());
         mesh.points.push_back(point);
         mesh.spacing.push_back(spacing);
@@ -435,6 +439,7 @@ inline IndependentBasins initializeCellShells(const voronoi::VoronoiContext& con
         sorted.resize(active);
     }
     std::vector<InitialShellMesh> meshes(order.size());
+    std::atomic_size_t total_points{0};
     struct Scratch {std::pmr::memory_resource* memory;};
     auto build=[&](size_t i,Scratch& scratch) {
         const auto& source=context.cells[order[i]];
@@ -442,7 +447,7 @@ inline IndependentBasins initializeCellShells(const voronoi::VoronoiContext& con
         try {
             auto image=cell.cartToFrac()*(center.position-source.meta.center);
             for(size_t k=0;k<3;++k) image[k]=std::round(image[k]);
-            meshes[i]=triangulateCell(source,cell.fracToCart()*image,sampling,atoms.size(),scratch.memory);
+            meshes[i]=triangulateCell(source,cell.fracToCart()*image,sampling,atoms.size(),scratch.memory,&total_points);
         } catch(const std::length_error& error) {
             throw std::length_error(basinFailure(center.atom,error.what()));
         } catch(const std::exception& error) {
@@ -893,6 +898,7 @@ struct IndependentDensityRefinement {
 struct IndependentDensityMeshReport {
     bool checked=false;
     size_t candidates=0,splits=0,deferred=0,midpoint_samples=0;
+    size_t resampled_vertices=0;
     double shortest_deferred_edge=0,longest_deferred_edge=0;
     std::vector<std::array<SurfaceIndex,2>> deferred_examples;
 };
@@ -1184,6 +1190,24 @@ public:
                 if(refinement_spacing==0)
                     for(auto v:{c.edge.a,c.edge.b})for(size_t j=old.neighbor_offsets[v];j<old.neighbor_offsets[v+1];++j)conflict|=blocked[old.neighbors[j]]!=0;
                 if(conflict)continue;
+                if (c.collapse) {
+                    const auto middle = (p[c.edge.a] + p[c.edge.b]) * .5;
+                    bool valid = true;
+                    for (auto vertex : {c.edge.a, c.edge.b}) {
+                        for (size_t j = old.triangle_offsets[vertex]; j < old.triangle_offsets[vertex + 1]; ++j) {
+                            const auto& triangle = old.triangles[old.incident_triangles[j]].vertices;
+                            const auto opposite = vertex == c.edge.a ? c.edge.b : c.edge.a;
+                            if (std::find(triangle.begin(), triangle.end(), opposite) != triangle.end()) continue;
+                            const std::array<SurfacePoint, 3> before{p[triangle[0]], p[triangle[1]], p[triangle[2]]};
+                            auto after = before;
+                            after[std::find(triangle.begin(), triangle.end(), vertex)-triangle.begin()] = middle;
+                            const auto old_normal = SurfacePoint::Vector(before[1]-before[0], before[2]-before[0]);
+                            const auto new_normal = SurfacePoint::Vector(after[1]-after[0], after[2]-after[0]);
+                            if (!(SurfacePoint::Scalar(old_normal, new_normal) > 0.)) valid = false;
+                        }
+                    }
+                    if (!valid) continue;
+                }
                 if(result.collapses+result.splits+selected.size()>=options.max_operations){result.limited=true;break;}
                 if(!c.collapse&&p.size()+additions>=options.max_vertices){result.limited=true;continue;}
                 selected.push_back(c);additions+=!c.collapse;
@@ -1259,7 +1283,25 @@ public:
             add_time(result.edit_seconds,edit_begin);
         }
         const auto scan_begin=timestamp();
-        if(result.density.candidates||refinement_spacing>0) {
+        if(result.density.checked) {
+            std::vector<SurfacePoint> unsampled;
+            std::vector<size_t> unsampled_indices;
+            for (size_t i = 0; i < refinement_density.size(); ++i)
+                if (!std::isfinite(refinement_density[i])) {
+                    unsampled_indices.push_back(i);
+                    unsampled.push_back(state.positions()[i]);
+                }
+            if (!unsampled.empty() && !result.field_limited && !result.invalid_field) {
+                std::vector<double> density(unsampled.size());
+                if (!(*sample_midpoints)(unsampled, density)) result.field_limited = true;
+                else {
+                    result.density.resampled_vertices += unsampled.size();
+                    for (size_t i = 0; i < density.size(); ++i) {
+                        if (!std::isfinite(density[i])) result.invalid_field = true;
+                        refinement_density[unsampled_indices[i]] = density[i];
+                    }
+                }
+            }
             double shortest=INFINITY,longest=0;
             result.density.deferred=density_edges([&](Edge edge){
                 const double length=(state.positions()[edge.a]-state.positions()[edge.b]).rSq();
@@ -1582,7 +1624,9 @@ template<class Field> IndependentRelaxationResult relaxSurface(IndependentBasins
         }
         report.mean_normal/=n;report.mean_attraction/=n;report.mean_net/=n;report.mean_tangential/=n;report.mean_alpha_movement/=n;
         // Rebuild at the full-iteration boundary for the residual and next normal step.
-        const bool repair_now=!options.repair_only_at_alpha_changes||report.compensation.changed;
+        const bool refine_rollback=options.rollback_refinement_spacing&&
+            std::any_of(rollback_streaks.begin(),rollback_streaks.end(),[](const auto& s){return s.void_steps>3;});
+        const bool repair_now=!options.repair_only_at_alpha_changes||report.compensation.changed||refine_rollback;
         const bool refine_density=repair_now&&options.mesh.enabled&&options.density_refinement&&
             (report.compensation.changed||report.alpha_next==0);
         const double refinement_spacing=report.alpha_used>0&&report.alpha_next==0
@@ -1597,8 +1641,6 @@ template<class Field> IndependentRelaxationResult relaxSurface(IndependentBasins
             if(!refresh(&IndependentIterationTiming::field_before_repair,fresh_density)){result.last=report;return finish(RelaxationStatus::EvaluationLimit);}
             if(!valid_field()){result.last=report;return finish(RelaxationStatus::InvalidField);}
         }
-        const bool refine_rollback=options.rollback_refinement_spacing&&
-            std::any_of(rollback_streaks.begin(),rollback_streaks.end(),[](const auto& s){return s.void_steps>3;});
         const auto repaired=repair_now?repair(iteration,
             refine_density?options.density_refinement->threshold(report.density_target_spacing):0,refine_rollback,refinement_spacing)
             :IndependentMeshResult{};
@@ -1621,9 +1663,15 @@ template<class Field> IndependentRelaxationResult relaxSurface(IndependentBasins
             }
             report.rms_net_normal=std::sqrt(squared/n);
         }
-        if(!options.normal_step_from_cached_field) {
+        const bool small=std::max({report.max_normal,report.max_attraction,report.neighbor_plane.max_movement,
+                                 report.active_probes.max_movement}) <= options.movement_tolerance;
+        const bool convergence_candidate=options.stop_on_convergence && small &&
+            !repaired.changed() && !repaired.remaining_bad;
+        if(!options.normal_step_from_cached_field || convergence_candidate) {
             if(!refresh(&IndependentIterationTiming::field_after_repair)){result.last=report;return finish(RelaxationStatus::EvaluationLimit);}
             if(!valid_field()){result.last=report;return finish(RelaxationStatus::InvalidField);}
+            report.max_scaled_flux=0.;
+            for (auto& basin : report.basins) basin.max_scaled_flux=0.;
             measure_flux(report);
         }
         if(timing){timing->total=std::chrono::duration<double>(Clock::now()-iteration_begin).count();timing=nullptr;}
@@ -1631,10 +1679,7 @@ template<class Field> IndependentRelaxationResult relaxSurface(IndependentBasins
         if(refinement_spacing>0&&(repaired.limited||repaired.remaining_long_edges||repaired.density.deferred))
             return finish(RelaxationStatus::NeedsRefinement);
         if(options.stop_after_iteration && options.stop_after_iteration(report,state))return finish(RelaxationStatus::Stopped);
-        const bool small=std::max({report.max_normal,report.max_attraction,report.neighbor_plane.max_movement,
-                                 report.active_probes.max_movement})
-            <=options.movement_tolerance;
-        if(options.stop_on_convergence && small && report.max_scaled_flux<=1 && !repaired.changed() && !repaired.remaining_bad &&
+        if(convergence_candidate && report.max_scaled_flux<=1 &&
            (repair_now||!IndependentMeshEditor::countBad(state,options.mesh,options.normal)))
             return finish(RelaxationStatus::Converged);
         if(repaired.limited)return finish(RelaxationStatus::NeedsRefinement);

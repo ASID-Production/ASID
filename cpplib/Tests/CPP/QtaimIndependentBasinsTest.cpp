@@ -645,14 +645,29 @@ TEST(QtaimCrystalSymmetry, SymmetricSeedCellsPreserveVolumesAndPeriodicFaceOwner
         const auto image=symmetricVoronoiCellImage(reduced.context,cell,seeds,i);
         const auto& reference=full.context.cells[i];
         EXPECT_NEAR(image.meta.volume,reference.meta.volume,1e-8);
+        double signed_volume=0.;
         for(size_t j=0;j<image.topo.face.size();++j) {
             const auto& face=image.topo.face.data()[j];
             ASSERT_FALSE(face._pad&1);
+            std::vector<Point> cycle;
+            auto edge=face.first_edge_id;
+            do {
+                const auto& half_edge=image.topo.edge.get_by_id(edge);
+                cycle.push_back(image.topo.vert.get_by_id(half_edge.origin_vertex_id).pos);
+                edge=half_edge.next_edge_id;
+            } while(edge!=face.first_edge_id);
+            ASSERT_GE(cycle.size(),3u);
+            const auto a=cycle.front()-image.meta.center;
+            for(size_t k=1;k+1<cycle.size();++k) {
+                const auto b=cycle[k]-image.meta.center, c=cycle[k+1]-image.meta.center;
+                signed_volume+=Point::Scalar(a,Point::Vector(b,c))/6.;
+            }
             const auto begin=reference.topo.face.data();
             EXPECT_TRUE(std::any_of(begin,begin+reference.topo.face.size(),[&](const auto& other){
                 return face.other_cell==other.other_cell&&face.other_shift.get_code()==other.other_shift.get_code();
             }));
         }
+        EXPECT_NEAR(signed_volume,reference.meta.volume,1e-8);
     }
 }
 

@@ -97,7 +97,9 @@ namespace cpplib {
 		}
 
 		void create(value_type r_min, value_type r_max, size_t n_knots, const std::vector<value_type>& values) {
-            // Trusted HPC input: ED metadata/values are checked by DensityParser.
+            if (n_knots == 0 || n_knots > SIZE || !std::isfinite(r_min) ||
+                !std::isfinite(r_max) || !(r_min > 0) || !(r_max > r_min))
+                throw std::invalid_argument("Spline: invalid logarithmic grid");
             std::vector<value_type> knots(n_knots + 1);
             const auto log_min = std::log(r_min);
             const auto delta = (std::log(r_max) - log_min) / n_knots;
@@ -111,6 +113,12 @@ namespace cpplib {
             create(knots, values);
         }
         void create(const std::vector<value_type>& knots, const std::vector<value_type>& values) {
+            if (knots.size() < 2 || knots.size() > SIZE + 1 || knots.size() != values.size() ||
+                !(knots.front() >= 0))
+                throw std::invalid_argument("Spline: invalid breakpoint count or first radius");
+            for (size_t i = 1; i < knots.size(); ++i)
+                if (!std::isfinite(knots[i]) || !(knots[i] > knots[i - 1]))
+                    throw std::invalid_argument("Spline: breakpoints must be finite and strictly increasing");
             const size_t n_knots = knots.size() - 1;
             m_ = n_knots;
             r_max_ = knots.back();

@@ -8,7 +8,7 @@ import textwrap
 import unittest
 
 
-EXTENSION = pathlib.Path(os.environ["CPPLIB_TEST_EXTENSION"]) if "CPPLIB_TEST_EXTENSION" in os.environ else (
+EXTENSION = pathlib.Path(os.environ["CPPLIB_TEST_EXTENSION"]).resolve() if "CPPLIB_TEST_EXTENSION" in os.environ else (
     pathlib.Path(__file__).resolve().parents[3]
     / "module"
     / ("cpplib.pyd" if sys.platform == "win32" else "cpplib.so")

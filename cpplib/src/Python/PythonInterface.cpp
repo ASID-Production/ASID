@@ -89,10 +89,14 @@ private:
         types.reserve(static_cast<size_t>(count)); points.reserve(static_cast<size_t>(count));
         for (Py_ssize_t i = 0; i < count; ++i) {
             PyObject* atom = PyList_GetItem(tuples,i);
+            if (!atom) invalid_python_input(PyExc_TypeError, "Atom list changed during conversion");
             if constexpr (Validate) {
-                if (!atom || !PyTuple_Check(atom) || PyTuple_Size(atom) != 4)
+                if (!PyTuple_Check(atom) || PyTuple_Size(atom) != 4)
                     invalid_python_input(PyExc_TypeError, "Each atom must be a (type, x, y, z) tuple");
             }
+            // Numeric conversion can execute Python and remove this tuple from the list.
+            Py_INCREF(atom);
+            const std::unique_ptr<PyObject, decltype(&Py_DecRef)> owned_atom(atom, Py_DecRef);
             const long type = PyLong_AsLong(PyTuple_GetItem(atom,0));
             if constexpr (Validate) {
                 if (PyErr_Occurred()) invalid_python_input(PyExc_TypeError, "Atom type must be an integer");
@@ -137,7 +141,7 @@ struct Prepare_IC : public Prepare_WC {
         symm_storage.reserve(static_cast<size_t>(count));
         // Match exactly three bounded affine expressions before the legacy parser,
         // which assumes commas and uses signed int arithmetic for numeric terms.
-        static const std::string term=R"((?:[xyzXYZ]|[0-9]{1,8}(?:\.[0-9]{1,8})?(?:/[1-9][0-9]{0,7})?))";
+        static const std::string term=R"((?:[xyzXYZ]|[0-9]{1,8}(?:/[1-9][0-9]{0,7})?|[0-9]{0,7}\.[0-9]{1,8}))";
         static const std::string expression="[+-]?"+term+"(?:[+-]"+term+")*";
         static const std::regex pattern("^"+expression+","+expression+","+expression+"$");
         for (Py_ssize_t i=0;i<count;++i) {
@@ -155,6 +159,8 @@ struct Prepare_IC : public Prepare_WC {
                     if (++digits>8) invalid_python_input(PyExc_ValueError,"Symmetry number is too large");
                 } else if (ch!='.') digits=0;
                 compact+=ch;
+                if (compact.size() > 256)
+                    invalid_python_input(PyExc_ValueError, "Symmetry expression is too long");
             }
             if (!std::regex_match(compact,pattern)) invalid_python_input(PyExc_ValueError,"Invalid symmetry expression");
             symm_storage.push_back(std::move(compact));
@@ -231,23 +237,6 @@ static std::array<std::pair<cpplib::basic_types::FloatingPointType, cpplib::basi
 	}
 	return value;
 }
-template<std::integral I>
-inline static ErrorState pyListToVectorInt(PyObject* plist, std::vector<I>* pret) {
-	const Py_ssize_t s = PyList_Size(plist);
-	std::vector<I>& ret = *pret;
-	ret.resize(s);
-	if constexpr (sizeof(I) <= 4) {
-		for (Py_ssize_t i = 0; i < s; i++) {
-			ret[i] = static_cast<I>(PyLong_AsLong(PyList_GetItem(plist, i)));
-		}
-	} else {
-		for (Py_ssize_t i = 0; i < s; i++) {
-			ret[i] = static_cast<I>(PyLong_AsLongLong(PyList_GetItem(plist, i)));
-		}
-	}
-	return ErrorState::OK;
-}
-
 // Internal handlers retain C++ linkage so /EHsc catches their exceptions.
 namespace {
 
@@ -909,16 +898,24 @@ namespace {
 		LOG_INTERFACE_GUARD("cpplib_Voronoi");
 
 		FloatingPointType cutoff = static_cast<FloatingPointType>(cutoff_temp);
+		if (!std::isfinite(cutoff) || cutoff <= 0)
+			invalid_python_input(PyExc_ValueError, "cutoff must be finite and positive");
 
 		Prepare_IC all(ocell, osymm, otuples);
-		auto ps = all.points.size();
-		std::vector<uint8_t> intbools;
-		intbools.reserve(ps);
-		pyListToVectorInt(obools, &intbools);
+		const Py_ssize_t flag_count = PyList_Size(obools);
+		if (flag_count < 0)
+			invalid_python_input(PyExc_TypeError, "Voronoi selection must be a list");
+		std::vector<uint8_t> asymmetric_selection(all.points.size(), 0);
+		const auto supplied = std::min(asymmetric_selection.size(), static_cast<size_t>(flag_count));
+		for (size_t i = 0; i < supplied; ++i) {
+			PyObject* flag = PyList_GetItem(obools, static_cast<Py_ssize_t>(i));
+			if (!flag) return nullptr;
+			const long value = PyLong_AsLong(flag);
+			if (PyErr_Occurred()) return nullptr;
+			asymmetric_selection[i] = value != 0;
+		}
 
 		geometry::Cell cell(all.cell);
-
-		intbools.resize(all.points.size(), 0);
 
 		std::vector<geometry::Symm<FloatingPointType>> symmvec;
 		symmvec.reserve(all.symm.size());
@@ -929,17 +926,23 @@ namespace {
 
 		cluster_detail::UnitCellBuilder ucb(symmvec);
 		auto buildresult = ucb.build(all.points, all.types);
-
+		const auto& atoms = buildresult.atoms;
+		// The first operation places the asymmetric unit. Other images clip
+		// those cells but do not get cells of their own.
+		std::vector<uint8_t> selected(atoms.size(), 0);
+		for (size_t i = 0; i < atoms.size(); ++i)
+			if (atoms.symm_indexes[i] == 0)
+				selected[i] = asymmetric_selection[atoms.indexes[i]];
 
 		voronoi::VoronoiPipeline pipe;
-		pipe.build(buildresult.atoms.points, cell, cutoff, true, &intbools);
+		pipe.build(atoms.points, cell, cutoff, true, &selected);
 
 		auto vf = pipe.fuse();
 
 		// Build return value
 		return Py_BuildValue("{s:N,s:N}",
-							 "voronoi_cells", py_util::convert(vf),
-							 "unit_cell", py_util::convert(buildresult.atoms));
+							 "voronoi_cells", py_util::convert(vf, cell.cartToFrac()),
+							 "unit_cell", py_util::convert(atoms));
 	}
 
 	static PyObject* cpplib_FindCP(PyObject* self, PyObject* args) {
@@ -989,25 +992,22 @@ namespace {
 		// 1. Calculate theoretical radius.
 
 		const auto ED_cutoff = cpplib::BaderOperator::GetOptimalRadius(3.0, 1.0E-6, ed.splines(), buildresult.atoms.types);
-		const size_t max_type = ed.size();
-		const size_t initial_type_size = buildresult.atoms.types.size();
 
 		// 2. Use cutoff for prepare PointsSoA
 		cpplib::PointsSoA<double> psoa;
 		psoa.initializeWithPeriodicImages(buildresult.atoms.points, buildresult.atoms.types, cell.fracToCart(), cell.cartToFrac(), ED_cutoff);
 
 		// Optimize points
-		std::array<double, 1> array_of_eps{{1.0e-12}};
-		for (auto& cp : critical_points) {
-
-			auto val = CriticalPoint::CalculateEDinPoint(cp.pos_, psoa, ed.splines());
-			cp.UpdateVal(val);
-
-			for (double eps:array_of_eps) {
-
-				BaderOperator::OptimizePoint(cp, psoa, ed.splines(), eps);
-			}
+		size_t converged = 0;
+		for (size_t i = 0; i < critical_points.size(); ++i) {
+			auto& cp = critical_points[i];
+			cp.UpdateVal(CriticalPoint::CalculateEDinPoint(cp.pos_, psoa, ed.splines()));
+			if (!BaderOperator::OptimizePoint(cp, psoa, ed.splines(), 1.e-12))
+				continue;
+			if (converged != i) critical_points[converged] = std::move(cp);
+			++converged;
 		}
+		critical_points.erase(critical_points.begin() + converged, critical_points.end());
 
 		BaderOperator::deleteAllDublicates(critical_points, 0.05);
 
@@ -1027,6 +1027,7 @@ namespace {
 		// Write Paths
 		{
 			std::ofstream file_paths("paths.pdb", std::ios::binary);
+			if (!file_paths) throw std::runtime_error("FindCP: cannot open paths.pdb");
 			size_t total_i = 1;
 			size_t path_i = 1;
 			for (auto& path : paths) {
@@ -1050,6 +1051,8 @@ namespace {
 
 				path_i++;
 			}
+			file_paths.close();
+			if (!file_paths) throw std::runtime_error("FindCP: cannot write paths.pdb");
 		}
 		Py_RETURN_NONE;
 	}
@@ -1128,7 +1131,7 @@ namespace {
                     calculateCrystalBasins(cell,sites,profiles,options,&pool);
             }();
             const auto number=[](double x){return own(std::isfinite(x)?PyFloat_FromDouble(x):Py_BuildValue("O",Py_None));};
-            static const char* statuses[]={"Success","MissingBoundary","RayBudgetExceeded","EvaluationLimit","InvalidField","RadialNotConverged"};
+            static const char* statuses[]={"Success","MissingBoundary","RayBudgetExceeded","EvaluationLimit","InvalidField","RadialNotConverged","NucleusOutside"};
             const auto basins=qtaim_list(result.integrals,[&](const auto& row) {
                 const auto i=row.atom;
                 const auto f=repartition_detail::wrap(sites[i].fractional).first;

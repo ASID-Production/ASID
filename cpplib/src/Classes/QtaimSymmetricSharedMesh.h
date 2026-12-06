@@ -16,6 +16,10 @@ inline SurfacePoint fractionalShift(LatticeShift shift) {
     return {double(shift[0]),double(shift[1]),double(shift[2])};
 }
 
+struct AmbiguousPeriodicImage : std::invalid_argument {
+    AmbiguousPeriodicImage() : std::invalid_argument("QTAIM: ambiguous periodic symmetry image") {}
+};
+
 class PeriodicPositions {
     using Bin=std::array<int,3>;
 public:
@@ -54,7 +58,7 @@ public:
                 if((cell_.fracToCart()*(delta-fractionalShift(shift))).rSq()>tolerance_*tolerance_||
                    !accept(it->second,shift))continue;
                 if(found.vertex!=invalid_surface_index)
-                    throw std::invalid_argument("QTAIM: ambiguous periodic symmetry image");
+                    throw AmbiguousPeriodicImage();
                 found={it->second,shift};
             }
         }

@@ -118,6 +118,9 @@ inline PointCollapseResult SurfaceMeshEditor::collapsePoints(SurfaceState& s,con
     if(!std::isfinite(distance)||distance<0||(o.distance_fraction>0&&o.distance==0&&!(s.resolution().bulk_spacing>0)))throw std::invalid_argument("QTAIM: point collapse needs hm or an absolute distance");
     if(distance==0||n<2)return result;
     bool limited=false;const auto pairs=spatialPairs(s,0,o.max_spatial_entries,limited,distance);result.limited=limited;result.candidates=pairs.size();if(limited||pairs.empty())return result;
+    for(size_t i=0;i<n;++i)
+        if(s.topology()->constraints[i].kind==VertexKind::FaceInterior && s.topology()->vertices[i].surfaces.empty())
+            throw std::invalid_argument("QTAIM: cannot collapse a mesh with an unused face vertex");
     Draft d(s);std::vector<SurfaceIndex> parent(n);std::iota(parent.begin(),parent.end(),0);std::vector<LatticeShift> rebase(n);
     auto resolve=[&](PeriodicVertexRef r){while(parent[r.vertex]!=r.vertex){r.shift=add(r.shift,rebase[r.vertex]);r.vertex=parent[r.vertex];}return r;};
     const auto cart=s.cell().fracToCart();auto translation=[&](LatticeShift shift){return cart*SurfacePoint{double(shift[0]),double(shift[1]),double(shift[2])};};

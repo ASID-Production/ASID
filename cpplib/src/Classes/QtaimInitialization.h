@@ -55,6 +55,15 @@ inline std::vector<LineCoordinate> sampleInitialLine(double length,double he,dou
     size_t n=std::max(size_t{1},size_t(required));
     auto parameter=[&](double u){return (1-beta)*u+.5*beta*(1-std::cos(std::numbers::pi*u));};
     auto spacing=[&](double u){return std::max(minimum,he*(1-beta+beta*std::numbers::pi/2*std::sin(std::numbers::pi*u))/derivative);};
+    // The biased line spacing is shortest at the endpoints. Reduce the initial
+    // segment count if those segments would be shorter than the minimum.
+    size_t lo=1, hi=n;
+    while(lo<hi) {
+        const auto candidate=lo+(hi-lo+1)/2;
+        if(length*parameter(1./candidate)>=minimum) lo=candidate;
+        else hi=candidate-1;
+    }
+    n=lo;
     for(;;){bool resolved=true;for(size_t j=0;j<n;++j)if(length*(parameter(double(j+1)/n)-parameter(double(j)/n))>1.5*std::min(spacing(double(j)/n),spacing(double(j+1)/n))*(1+1e-10)){resolved=false;break;}if(resolved)break;
         if(n>budget/2)throw std::length_error("QTAIM: line sampling budget exceeded");n*=2;}
     std::vector<LineCoordinate> samples;samples.reserve(n+1);double previous=0;
@@ -599,7 +608,17 @@ inline SurfaceState initializeSurface(const voronoi::VoronoiContext& context,
     }
     if(config.check_preparation_diagonals){
         MeshAdaptationOptions options;options.collapse_fraction=0;options.split_long_edges=false;
-        options.minimum_quality=config.minimum_quality;remeshSurface(state,options);
+        options.minimum_quality=config.minimum_quality;
+        auto candidate=state.copyForFrame(state.cell(),state.frame());
+        if (remeshSurface(candidate,options).changed()) {
+            const auto checked=validateInitialMesh(candidate);
+            bool volumes_match=checked.ok();
+            for(size_t i=0;i<atoms.size()&&volumes_match;++i) {
+                const double expected=context.cells[i].meta.volume;
+                volumes_match=std::abs(checked.basin_volumes[i]-expected)<=1e-7*std::max(1.,expected);
+            }
+            if (volumes_match) state=std::move(candidate);
+        }
     }
     return state;
 }
@@ -646,7 +665,7 @@ inline SurfaceState splitSurfaceEdge(const SurfaceState& state,SurfaceIndex edge
         }
     }
     if(top.generation==std::numeric_limits<uint64_t>::max()) throw std::overflow_error("QTAIM: mesh generation overflow");
-    builder.setSkeleton(top.skeleton,std::move(samples),top.generation+1);
+    builder.reuseSkeleton(state,std::move(samples),top.generation+1);
     if(state.resolution().bulk_spacing>0) builder.setResolutionProfile(state.resolution().bulk_spacing,
         state.resolution().endpoint_bias,state.resolution().min_spacing,state.resolution().edge_spacing);
     auto correction=state.correction();

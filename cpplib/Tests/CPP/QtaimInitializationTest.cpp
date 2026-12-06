@@ -197,10 +197,15 @@ TEST(QtaimInitializationTest, RegularGridParallelPreparationIsDeterministicAndBu
 
 TEST(QtaimInitializationTest, ShorterDiagonalFlipPreservesBoundaryAndOrientation) {
     mesh_detail::LocalFace face;face.points={{0,0,0},{3,0,0},{3,1,0},{1,1,0}};face.triangles={{{0,1,2}},{{0,2,3}}};
-    face.boundary={{0,1},{1,2},{2,3},{0,3}};face.flipShorterDiagonals({0,0,1},std::pmr::get_default_resource());
+    face.boundary={{0,1},{1,2},{2,3},{0,3}};
+    auto protected_face=face;
+    face.flipShorterDiagonals({0,0,1},std::pmr::get_default_resource());
     const auto edges=face.adjacency();EXPECT_TRUE(edges.contains({1,3}));EXPECT_FALSE(edges.contains({0,2}));
     for(const auto& t:face.triangles)EXPECT_GT(SurfacePoint::Vector(face.points[t[1]]-face.points[t[0]],face.points[t[2]]-face.points[t[0]])[2],0);
-    face.boundary.insert({1,3});const auto original=face.triangles;face.flipShorterDiagonals({0,0,1},std::pmr::get_default_resource());EXPECT_EQ(face.triangles,original);
+    protected_face.boundary.insert({0,2});
+    const auto original=protected_face.triangles;
+    protected_face.flipShorterDiagonals({0,0,1},std::pmr::get_default_resource());
+    EXPECT_EQ(protected_face.triangles,original);
 }
 
 TEST(QtaimInitializationTest, ShorterDiagonalCanWorsenEdgeRatio) {

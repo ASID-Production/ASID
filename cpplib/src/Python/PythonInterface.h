@@ -85,9 +85,11 @@ namespace py_util {
 							 const cpplib::voronoi::VoronoiFused& vf);
 
 	inline PyObject* convert(const cpplib::voronoi::VoronoiFused::PolyhedronFused& p,
-							 const cpplib::voronoi::VoronoiFused& vf);
+							 const cpplib::voronoi::VoronoiFused& vf,
+							 const cpplib::voronoi::MatrixType& cart_to_frac);
 
-	inline PyObject* convert(const cpplib::voronoi::VoronoiFused& vf);
+	inline PyObject* convert(const cpplib::voronoi::VoronoiFused& vf,
+							 const cpplib::voronoi::MatrixType& cart_to_frac);
 
 	inline bool add_to_dict(const char* key, PyObject* val, PyObject* dict) {
 		if (!val) return false;
@@ -271,7 +273,7 @@ namespace py_util {
 		return list;
 	}
 
-	// Slice of global vertex IDs -> Python list of 3D points.
+	// Slice of global vertex IDs into the Python result's vertex list.
 	inline PyObject* convert_vertex_slice(
 		const cpplib::voronoi::VoronoiFused& vf,
 		const std::vector<uint32_t>& ids,
@@ -292,7 +294,7 @@ namespace py_util {
 
 		for (uint16_t i = 0; i < count; ++i) {
 			const uint32_t gid = ids[offset + i];
-			PyObject* item = convert(vf.vertices[gid]);
+			PyObject* item = convert(gid);
 			if (!item) [[unlikely]] {
 				Py_DECREF(list);
 				return nullptr;
@@ -404,7 +406,7 @@ namespace py_util {
 			return nullptr;
 		}
 
-		PyObject* other = convert(p.other_atom);
+		PyObject* other = p.external_boundary ? Py_NewRef(Py_None) : convert(p.other_atom);
 		if (!other) [[unlikely]] {
 			Py_DECREF(atoms);
 			Py_DECREF(dict);
@@ -418,7 +420,7 @@ namespace py_util {
 		}
 
 		if (!add_to_dict("atoms", atoms, dict) ||
-			!add_to_dict("shift", convert(p.other_shift.get_code()), dict) ||
+			!add_to_dict("shift", convert(p.other_shift.get_shift()), dict) ||
 			!add_to_dict("area", convert(p.area), dict) ||
 			!add_to_dict("solid_angle", convert(p.solid_angle), dict)) [[unlikely]]
 		{
@@ -433,7 +435,8 @@ namespace py_util {
 	//  PolyhedronFused (CSR-aware) -> dict
 	// ---------------------------------------------------------------------------
 	inline PyObject* convert(const cpplib::voronoi::VoronoiFused::PolyhedronFused& p,
-							 const cpplib::voronoi::VoronoiFused& vf)
+							 const cpplib::voronoi::VoronoiFused& vf,
+							 const cpplib::voronoi::MatrixType& cart_to_frac)
 	{
 		PyObject* dict = PyDict_New();
 		if (!dict) [[unlikely]] return nullptr;
@@ -462,7 +465,7 @@ namespace py_util {
 			return nullptr;
 		}
 
-		if (!add_to_dict("center", convert(p.center), dict) ||
+		if (!add_to_dict("center", convert(cart_to_frac * p.center), dict) ||
 			!add_to_dict("volume", convert(p.volume), dict)) [[unlikely]]
 		{
 			Py_DECREF(dict);
@@ -475,7 +478,8 @@ namespace py_util {
 	// ---------------------------------------------------------------------------
 	//  VoronoiFused -> dict
 	// ---------------------------------------------------------------------------
-	inline PyObject* convert(const cpplib::voronoi::VoronoiFused& vf) {
+	inline PyObject* convert(const cpplib::voronoi::VoronoiFused& vf,
+							 const cpplib::voronoi::MatrixType& cart_to_frac) {
 		PyObject* dict = PyDict_New();
 		if (!dict) [[unlikely]] return nullptr;
 
@@ -485,8 +489,9 @@ namespace py_util {
         if (!add_to_dict("polygons", convert_list(vf.polygons,
                 [&](const auto& p) { return convert(p, vf); }), dict) ||
             !add_to_dict("polyhedra", convert_list(vf.polyhedra,
-                [&](const auto& p) { return convert(p, vf); }), dict) ||
-            !add_to_dict("vertices", convert(vf.vertices), dict) ||
+                [&](const auto& p) { return convert(p, vf, cart_to_frac); }), dict) ||
+            !add_to_dict("vertices", convert_list(vf.vertices,
+                [&](const auto& p) { return convert(cart_to_frac * p); }), dict) ||
             !add_to_dict("edges", convert(vf.edges), dict)) {
             Py_DECREF(dict);
             return nullptr;

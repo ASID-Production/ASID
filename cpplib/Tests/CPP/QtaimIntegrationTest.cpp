@@ -51,6 +51,23 @@ TEST(QtaimIntegrationTest, SegmentParityReentersANonStarShapedShellAndHandlesBou
     EXPECT_EQ(octaBoundary().locateFromExterior({1,0,0}),BasinPointLocation::Boundary);
 }
 
+TEST(QtaimIntegrationTest, IntegratesToFirstExitAndRequiresTheNucleusInsideAClosedShell) {
+    const auto rule = lebedevQuadrature(6);
+    const auto prepared = prepareBasinIntegral(uBoundary({.5, 1.3, .4}), rule);
+    ASSERT_EQ(prepared.status, IntegrationStatus::Success);
+    const auto nodes = rule.nodes();
+    const auto exit = std::find_if(nodes.begin(), nodes.end(),
+        [](const auto& node) { return node.direction == SurfacePoint{1, 0, 0}; });
+    ASSERT_NE(exit, nodes.end());
+    EXPECT_NEAR(prepared.rays[exit - nodes.begin()].radius, .5, 1e-12);
+    const auto value = integrateDensity(prepared, [](const SurfacePoint&) { return 1.; }, 8);
+    EXPECT_EQ(value.status, IntegrationStatus::Success);
+    EXPECT_NEAR(value.population, prepared.volume, 1e-12);
+    const auto outside = prepareBasinIntegral(uBoundary({1.5, 1.3, .4}), rule);
+    EXPECT_EQ(outside.status, IntegrationStatus::NucleusOutside);
+    EXPECT_TRUE(std::isnan(outside.volume));
+}
+
 TEST(QtaimIntegrationTest, SegmentParityCountsBothSheetsOfAnIntersectingShell) {
     auto points=octaPoints();
     const auto other=octaPoints(1,{1.4,0,0});

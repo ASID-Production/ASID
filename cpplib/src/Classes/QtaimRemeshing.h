@@ -158,7 +158,23 @@ class SurfaceMeshEditor {
                 d.top.triangles[tid]={tri.surface,{a,m,c},{}};d.top.triangles.push_back({tri.surface,{m,b,c},{}});used[tid]=1;}++splits;
         }
         if(!flips&&!splits)return false;
-        for(size_t l=0;l<t.line_samples.size();++l){std::vector<PeriodicVertexRef> refs;const auto& old=t.line_samples[l].vertices;for(size_t j=0;j<old.size();++j){refs.push_back(old[j]);if(j+1==old.size())continue;const auto eid=findEdge(index,key(old[j],old[j+1]));if(eid==invalid_surface_index||mids[eid]==invalid_surface_index)continue;const auto& e=t.edges[eid].key;const auto placement=old[j].vertex==e.a?old[j].shift:old[j+1].shift;refs.push_back({mids[eid],placement});}d.top.line_samples[l].vertices=std::move(refs);}
+        for (size_t l = 0; l < t.line_samples.size(); ++l) {
+            std::vector<PeriodicVertexRef> refs;
+            const auto& old = t.line_samples[l].vertices;
+            for (size_t j = 0; j < old.size(); ++j) {
+                refs.push_back(old[j]);
+                if (j + 1 == old.size()) continue;
+                const auto first = old[j], last = old[j + 1];
+                const auto line_edge = key(first, last);
+                const auto eid = findEdge(index, line_edge);
+                if (eid != invalid_surface_index && mids[eid] != invalid_surface_index) {
+                    const bool forward = first.vertex == line_edge.a &&
+                        subtractShift(last.shift, first.shift) == line_edge.shift;
+                    refs.push_back({mids[eid], forward ? first.shift : last.shift});
+                }
+            }
+            d.top.line_samples[l].vertices = std::move(refs);
+        }
         if(!publish(s,std::move(d),o)){++result.rejected_batches;return false;}result.flips+=flips;result.splits+=splits;return true;
     }
     static bool collapseBatch(SurfaceState& s,const MeshAdaptationOptions& o,MeshAdaptationResult& result){
@@ -214,7 +230,7 @@ public:
     static PointCollapseResult collapsePoints(SurfaceState& s,const PointCollapseOptions& o);
     static MeshAdaptationResult adapt(SurfaceState& s,const MeshAdaptationOptions& o={}){
         if(s.iterationOpen())throw std::logic_error("QTAIM: remeshing requires a published geometry");
-        if(!std::isfinite(o.maximum_displacement_fraction)||o.maximum_displacement_fraction<=0||o.maximum_displacement_fraction>1||!std::isfinite(o.maximum_shape_ratio)||o.maximum_shape_ratio<=1||!std::isfinite(o.collapse_fraction)||o.collapse_fraction<0||o.collapse_fraction>=.5||!std::isfinite(o.minimum_quality)||o.minimum_quality<=0||o.minimum_quality>=1||!o.max_rounds||!o.max_operations_per_round||!o.max_spatial_entries||o.max_vertices<s.geometry().size())throw std::invalid_argument("QTAIM: invalid remeshing options");
+        if(!std::isfinite(o.maximum_displacement_fraction)||o.maximum_displacement_fraction<=0||o.maximum_displacement_fraction>1||!std::isfinite(o.maximum_shape_ratio)||o.maximum_shape_ratio<=1||!std::isfinite(o.collapse_fraction)||o.collapse_fraction<0||o.collapse_fraction>=.5||!std::isfinite(o.minimum_quality)||o.minimum_quality<0||o.minimum_quality>=1||!o.max_rounds||!o.max_operations_per_round||!o.max_spatial_entries||o.max_vertices<s.geometry().size())throw std::invalid_argument("QTAIM: invalid remeshing options");
         MeshAdaptationResult r;
         for(size_t round=0;round<o.max_rounds;++round){const bool collapsed=round==0&&collapseBatch(s,o,r),shaped=shapeBatch(s,o,r);if(!collapsed&&!shaped)break;++r.rounds;}
         for(const auto& t:s.topology()->triangles)r.remaining_bad_triangles+=adaptation_detail::ratio(adaptation_detail::points(s,t))>o.maximum_shape_ratio*(1+1e-10);

@@ -210,7 +210,14 @@ TraceResult traceGradient(const Field& field, const Point& start,
         ++r.accepted_steps;
         current = trial;
         d = next_direction;
-        have_current = s == Evaluation::Ready;
+        if (s == Evaluation::Stationary) {
+            if (auto label = capture(r.position)) {
+                r.attractor = *label;
+                return finish(TraceStatus::ReachedAttractor);
+            }
+            return finish(TraceStatus::Stationary);
+        }
+        have_current = true;
         if (error < o.position_tolerance/8) h = std::min(o.max_step, 2*h);
     }
 }

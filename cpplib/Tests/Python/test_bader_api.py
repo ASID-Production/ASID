@@ -1,3 +1,4 @@
+import importlib.util
 import pathlib
 import shutil
 import tempfile
@@ -83,6 +84,8 @@ print('FindCP OK')
             self.assertIn('FindCP OK', result.stdout)
 
     def test_voronoi_conversion_allocation_failures(self):
+        if importlib.util.find_spec("_testcapi") is None:
+            self.skipTest("CPython allocation-failure hooks are not installed")
         script = _LOAD_EXTENSION + """
 import _testcapi
 arguments = ([4.,4.,4.,90.,90.,90.], ['x,y,z'], [(1,.25,.25,.25)], [1], 6.)
@@ -102,4 +105,51 @@ assert cpplib.VoronoiCalculation(*arguments)['voronoi_cells']
 print('allocation paths checked')
 """
         result = _run_isolated(script, extension=EXTENSION, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_voronoi_uses_asymmetric_selection_and_fractional_geometry(self):
+        script = _LOAD_EXTENSION + """
+from math import isclose
+
+cell = [4., 6., 8., 90., 90., 90.]
+symm = ['x,y,z', '-x,-y,-z']
+atoms = [(1, 0., 0., 0.), (1, 0., 0., 0.), (1, .25, .25, .25)]
+result = cpplib.VoronoiCalculation(cell, symm, atoms, [False, False, True], 12.)
+sites = result['unit_cell']
+geometry = result['voronoi_cells']
+assert [(site['index'], site['symmref']) for site in sites] == [(0, 0), (2, 0), (2, 1)]
+assert [i for i, polyhedron in enumerate(geometry['polyhedra'])
+        if polyhedron['vertices']] == [1]
+assert all(isclose(value, .25) for value in geometry['polyhedra'][1]['center'])
+
+# ChemPack looks up both sets of vertex IDs in this same vertex list.
+vertices = geometry['vertices']
+polyhedron = geometry['polyhedra'][1]
+assert all(isinstance(index, int) and 0 <= index < len(vertices)
+           for index in polyhedron['vertices'])
+assert all(abs(vertices[index][axis] - .25) <= .5 + 1e-8
+           for index in polyhedron['vertices'] for axis in range(3))
+faces = [geometry['polygons'][index] for index in polyhedron['polygons']]
+assert faces
+assert any(any(face['shift']) for face in faces)
+for face in faces:
+    assert set(face['vertices']) <= set(polyhedron['vertices'])
+    assert len(face['shift']) == 3 and all(value in (-1, 0, 1) for value in face['shift'])
+"""
+        result = _run_isolated(script, extension=EXTENSION)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_voronoi_cutoff_faces_have_no_neighbor(self):
+        script = _LOAD_EXTENSION + """
+from math import isclose
+cell = [10., 10., 10., 90., 90., 90.]
+atoms = [(1, .2, .2, .2), (1, .7, .7, .7)]
+geometry = cpplib.VoronoiCalculation(cell, ['x,y,z'], atoms, [False, True], 1.)['voronoi_cells']
+polyhedron = geometry['polyhedra'][1]
+assert isclose(polyhedron['volume'], 8.)
+faces = [geometry['polygons'][index] for index in polyhedron['polygons']]
+assert len(faces) == 6
+assert all(face['atoms'] == [1, None] and face['shift'] == (0, 0, 0) for face in faces)
+"""
+        result = _run_isolated(script, extension=EXTENSION)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

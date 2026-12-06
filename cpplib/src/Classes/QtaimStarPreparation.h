@@ -129,7 +129,7 @@ inline StarCleanupResult cleanIndependentStar(IndependentBasins& state,const Sta
     const auto initial=checkIndependentStar(state,options.tolerance,options.max_ray_tests,pool);
     report.hidden_before=initial.hidden_count;report.ambiguous_before=initial.ambiguous_count;report.triangle_tests=initial.triangle_tests;
     if(initial.limited){report.status=StarCleanupStatus::IncompleteSearch;return report;}
-    if(!initial.hidden_count&&initial.angular_coverage_valid){report.angular_after=true;report.new_to_old.resize(p.size());std::iota(report.new_to_old.begin(),report.new_to_old.end(),SurfaceIndex{0});return report;}
+    if(!initial.hidden_count&&!initial.ambiguous_count&&initial.angular_coverage_valid){report.angular_after=true;report.new_to_old.resize(p.size());std::iota(report.new_to_old.begin(),report.new_to_old.end(),SurfaceIndex{0});return report;}
     std::vector<uint8_t> remove(p.size());
     for(size_t i=0;i<p.size();++i)if(initial.hidden[i]&&!initial.ambiguous[i]){remove[i]=1;report.removed_source_vertices.push_back(independent_detail::index(i));}
     std::vector<std::vector<star_preparation_detail::Triangle>> triangles(old.shells.size());
@@ -154,7 +154,7 @@ inline StarCleanupResult cleanIndependentStar(IndependentBasins& state,const Sta
         IndependentBasins candidate(top,std::move(positions));const auto checked=checkIndependentStar(candidate,options.tolerance,options.max_ray_tests,pool);
         report.triangle_tests+=checked.triangle_tests;report.hidden_after=checked.hidden_count;report.angular_after=checked.angular_coverage_valid;
         if(checked.limited){report.status=StarCleanupStatus::IncompleteSearch;return report;}
-        if(checked.hidden_count||!checked.angular_coverage_valid){report.status=StarCleanupStatus::InvalidCavity;return report;}
+        if(checked.hidden_count||checked.ambiguous_count||!checked.angular_coverage_valid){report.status=StarCleanupStatus::InvalidCavity;return report;}
         report.removed=report.removed_source_vertices.size();state=std::move(candidate);report.status=StarCleanupStatus::Repaired;
     }catch(const std::invalid_argument&){report.status=StarCleanupStatus::InvalidCavity;}
     return report;
@@ -168,11 +168,17 @@ struct StarPreparationResult {StarPreparationStatus status=StarPreparationStatus
 template<class Field> StarPreparationResult prepareStarForFusion(IndependentBasins& state,const Field& field,const StarPreparationOptions& options={},
     voronoi::WorkerPool* pool=nullptr,const std::function<void(size_t,StarPreparationStage,const IndependentBasins&)>& observer={}) {
     if(!options.max_rounds)throw std::invalid_argument("QTAIM: empty star preparation budget");StarPreparationResult result;
+    auto relaxation=options.relaxation;
+    relaxation.alpha.initial=0;
+    relaxation.max_iterations=1;
+    relaxation.mesh.enabled=false;
+    relaxation.check_final_star=false;
+    relaxation.mesh_spacing_on_first_zero.reset();
+    relaxation.validate();
     for(size_t k=1;k<=options.max_rounds;++k){StarPreparationRound round;round.round=k;round.cleanup=cleanIndependentStar(state,options.cleanup,pool);
         if(!round.cleanup.usable()){result.rounds.push_back(round);result.status=StarPreparationStatus::CleanupFailed;return result;}
         if(round.cleanup.status==StarCleanupStatus::Unchanged){result.status=StarPreparationStatus::Ready;return result;}
         if(observer)observer(k,StarPreparationStage::Cleanup,state);
-        auto relaxation=options.relaxation;relaxation.alpha.initial=0;relaxation.max_iterations=1;relaxation.mesh.enabled=false;relaxation.check_final_star=false;
         round.optimization=relaxSurface(state,field,relaxation,pool);result.rounds.push_back(round);
         if(observer)observer(k,StarPreparationStage::Optimization,state);
         const auto status=round.optimization.status;
@@ -180,7 +186,7 @@ template<class Field> StarPreparationResult prepareStarForFusion(IndependentBasi
             status!=RelaxationStatus::Stopped&&status!=RelaxationStatus::Stalled)){
             result.status=StarPreparationStatus::OptimizationFailed;return result;}
         const auto checked=checkIndependentStar(state,options.cleanup.tolerance,options.cleanup.max_ray_tests,pool);
-        if(!checked.limited&&!checked.hidden_count&&checked.angular_coverage_valid){result.status=StarPreparationStatus::Ready;return result;}
+        if(!checked.limited&&!checked.hidden_count&&!checked.ambiguous_count&&checked.angular_coverage_valid){result.status=StarPreparationStatus::Ready;return result;}
     }return result;
 }
 } // namespace cpplib::qtaim

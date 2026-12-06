@@ -57,6 +57,11 @@ inline CrystalSymmetryOrbits makeCrystalSymmetryOrbits(
     }
     if(std::none_of(operations.begin(),operations.end(),[](const auto& op){return op.is_Eq();}))
         throw std::invalid_argument("QTAIM: symmetry identity is missing");
+    for (size_t i = 0; i < operations.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (same_rotation(operations[i].mat, operations[j].mat) &&
+                close_fractional(operations[i].point - operations[j].point))
+                throw std::invalid_argument("QTAIM: duplicate periodic symmetry operation");
     for(const auto& a:operations)for(const auto& b:operations) {
         const auto rotation=a.mat*b.mat;
         const auto translation=a.GenSymm(b.point);
@@ -137,9 +142,9 @@ inline IndependentBasins expandSymmetricIndependentBasins(const IndependentBasin
         if(image.representative>=centers.size())
             throw std::invalid_argument("QTAIM: symmetry representative index is out of range");
         const auto atom=centers[image.representative].atom;
-        const auto source=std::lower_bound(original.shells.begin(),original.shells.end(),atom,
-            [](const IndependentShell& shell,StableAtomId id){return shell.atom<id;});
-        if(source==original.shells.end()||source->atom!=atom)
+        const auto source=std::find_if(original.shells.begin(),original.shells.end(),
+            [atom](const IndependentShell& shell){return shell.atom==atom;});
+        if(source==original.shells.end())
             throw std::invalid_argument("QTAIM: missing representative shell");
         const auto first=positions.size();
         const auto first_triangle=topology->triangles.size();

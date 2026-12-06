@@ -385,7 +385,8 @@ inline void updateLineResolution(SurfaceState& state) {
     state.updateResolution(std::move(spacing));
 }
 
-inline bool intersects(const std::array<SurfacePoint,3>& a,const std::array<SurfacePoint,3>& b) {
+inline bool intersects(const std::array<SurfacePoint,3>& a,const std::array<SurfacePoint,3>& b,
+                       std::span<const SurfacePoint> shared={}) {
     constexpr double eps=1e-9;
     for(size_t k=0;k<3;++k) {
         const double amin=std::min({a[0][k],a[1][k],a[2][k]}),amax=std::max({a[0][k],a[1][k],a[2][k]});
@@ -420,21 +421,33 @@ inline bool intersects(const std::array<SurfacePoint,3>& a,const std::array<Surf
         for(size_t i=0;i<3;++i)if(dot(cross(t[(i+1)%3]-t[i],p-t[i]),n)<-eps)return false;
         return true;
     };
+    const auto outside_shared = [&](const SurfacePoint& p) {
+        if (shared.empty()) return true;
+        if (shared.size() == 1) return (p-shared.front()).rSq() > eps*eps;
+        const auto edge = shared[1]-shared[0];
+        const auto d = p-shared[0];
+        const double length_sq = edge.rSq();
+        if (length_sq == 0.) return d.rSq() > eps*eps;
+        const double along = std::clamp(dot(d,edge)/length_sq, 0., 1.);
+        return (d-edge*along).rSq() > eps*eps;
+    };
     for(size_t i=0;i<3;++i) {
         const size_t j=(i+1)%3;
         if(std::abs(da[i]-da[j])>eps) {
             const double t=da[i]/(da[i]-da[j]);
-            if(t>=-eps && t<=1+eps && inside3(a[i]+(a[j]-a[i])*t,b,nb))return true;
+            const auto p=a[i]+(a[j]-a[i])*t;
+            if(t>=-eps && t<=1+eps && inside3(p,b,nb) && outside_shared(p))return true;
         }
         if(std::abs(db[i]-db[j])>eps) {
             const double t=db[i]/(db[i]-db[j]);
-            if(t>=-eps && t<=1+eps && inside3(b[i]+(b[j]-b[i])*t,a,na))return true;
+            const auto p=b[i]+(b[j]-b[i])*t;
+            if(t>=-eps && t<=1+eps && inside3(p,a,na) && outside_shared(p))return true;
         }
     }
     return false;
 }
-// Broad phase in fractional periodic buckets. Neighbouring triangles sharing
-// an actual placed vertex are handled by local orientation/quality checks.
+// Broad phase in fractional periodic buckets. Only the expected contact on
+// the shared placed vertex or edge is excluded from the intersection test.
 using IntersectionContact=cpplib::qtaim::IntersectionContact;
 inline bool remoteIntersections(const SurfaceState& state,const View& view,const GeometryFrame& geo,
                                const RelaxationOptions& o,size_t& pairs,bool& budget,std::vector<SurfaceIndex>* colliding=nullptr,
@@ -481,13 +494,16 @@ inline bool remoteIntersections(const SurfaceState& state,const View& view,const
         if(a.triangle==b.triangle && delta==LatticeShift{})continue;
         if(!tested.emplace(a.triangle,b.triangle,delta).second)continue;
         if(tested.size()>o.max_collision_entries){budget=true;return false;}
-        const auto& ta=top.triangles[a.triangle];const auto& tb=top.triangles[b.triangle];bool adjacent=false;
-        for(const auto& va:ta.vertices)for(const auto& vb:tb.vertices)
-            if(va.vertex==vb.vertex && va.shift==mesh_detail::add(vb.shift,delta))adjacent=true;
-        if(adjacent)continue;
+        const auto& ta=top.triangles[a.triangle];const auto& tb=top.triangles[b.triangle];
+        std::array<SurfacePoint,3> shared;
+        size_t shared_count=0;
+        for(const auto& va:ta.vertices)
+            if(std::any_of(tb.vertices.begin(),tb.vertices.end(),[&](const auto& vb) {
+                return va.vertex==vb.vertex && va.shift==mesh_detail::add(vb.shift,delta);
+            })) shared[shared_count++]=view.position(va);
         std::array<SurfacePoint,3> pa,pb;
         for(size_t k=0;k<3;++k){pa[k]=view.position(ta.vertices[k]);pb[k]=view.position(tb.vertices[k])+mesh_detail::translation(state.cell(),delta);}
-        ++pairs;if(intersects(pa,pb)) {
+        ++pairs;if(intersects(pa,pb,std::span(shared).first(shared_count))) {
             if(contacts)contacts->push_back({a.triangle,b.triangle,delta});
             if(colliding){for(auto r:ta.vertices)mesh_detail::unique(*colliding,r.vertex);for(auto r:tb.vertices)mesh_detail::unique(*colliding,r.vertex);}
             found=true;if(!collect_all)return true;
@@ -1159,7 +1175,8 @@ RelaxationResult relaxSurfacePass(SurfaceState& state,const Field& field,const R
                     if(lateral)proposals[k]=proposeLateral(state,i,field,view,layout,frame,cache,o,allowance);
                     else if(kind==VertexKind::JunctionNode && layout.geometric_junctions){
                         auto& p=proposals[k];p.candidate=cache[i];p.trust=state.correction()[i].trust;p.damping=state.correction()[i].damping;
-                        p.displacement=frame.constraints[i].node_target-view.geometry.position(i);
+                        p.displacement=clipped(frame.constraints[i].node_target-view.geometry.position(i),
+                            adjacentStepLimit(i,view,layout,o.maximum_displacement_fraction));
                         if(p.displacement.r()>o.minimum_step){p.candidate={view.geometry.position(i)+p.displacement,{},true};p.candidate.value=field(p.candidate.point);p.evaluations=1;p.joint_steps=1;}
                         else p.displacement={};
                     }
@@ -1366,7 +1383,11 @@ RelaxationResult relaxSurface(SurfaceState& state,const Field& field,const Relax
         if(o.remeshing_observer)pass_options.remeshing_observer=[&](size_t iteration,const MeshAdaptationResult& r,const SurfaceState& s){o.remeshing_observer(offset+iteration,r,s);};
         if(o.iteration_intersection_observer)pass_options.iteration_intersection_observer=[&](const IterationIntersectionReport& r,const SurfaceState& s){auto report=r;report.iteration+=offset;o.iteration_intersection_observer(report,s);};
         pass_options.max_evaluations=o.max_evaluations-total.evaluations;
-        if(!pass_options.max_evaluations)return finish(RelaxationStatus::EvaluationLimit);
+        if(!pass_options.max_evaluations) {
+            if(o.check_intersections && !total.intersections_checked)scan(total.iterations);
+            return finish(total.validation_limited?RelaxationStatus::ValidationLimit:
+                total.final_intersections_found?RelaxationStatus::IntersectionFound:RelaxationStatus::EvaluationLimit);
+        }
         const auto begin=std::chrono::steady_clock::now();
         const auto pass=relaxSurfacePass(state,field,pass_options,pool,offset,total.full_passes==0);++total.full_passes;
         total.optimization_seconds+=std::max(0.,std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count()-pass.intersection_seconds);
@@ -1374,6 +1395,7 @@ RelaxationResult relaxSurface(SurfaceState& state,const Field& field,const Relax
         cycle_iterations+=pass.iterations;
         ++total.pass_statuses[size_t(pass.status)];
         if(pass.status==RelaxationStatus::TopologyChanged){
+            total.intersections_checked=false;
             const bool due=o.intersection_mode!=IntersectionMode::EveryIteration||total.iterations%o.intersection_every==0||cycle_iterations>=o.max_iterations;
             if(o.check_intersections&&due&&scan(total.iterations))return finish(RelaxationStatus::IntersectionFound);
             if(total.validation_limited)return finish(RelaxationStatus::ValidationLimit);

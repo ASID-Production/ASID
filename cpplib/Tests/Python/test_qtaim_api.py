@@ -34,6 +34,7 @@ with ThreadPoolExecutor(2) as pool:
 assert plain["mesh"] is None
 assert plain["basins"] == with_mesh["basins"]
 assert len(plain["basins"]) == 48
+assert sorted(row["atom_id"] for row in plain["basins"]) == list(range(48))
 assert plain["run"]["independent_representatives"]
 assert plain["run"]["shared_representatives"]
 assert all(row["integration_status"] == "Success" for row in plain["basins"])

@@ -296,3 +296,20 @@ TEST(QtaimSharedStageTest, DensityRefinementSplitsEveryArmOfAPeriodicJunction) {
     EXPECT_TRUE(audit.edges.empty());
     EXPECT_TRUE(audit.fans.empty());
 }
+TEST(QtaimRepartitionTest, FaceQemMeasuresPlacedCornersAndRetainsContactOnlyVertices) {
+    using namespace cpplib::qtaim;
+    SharedRepairMesh mesh{cpplib::geometry::Cell<double>(4,4,4,90,90,90)};
+    mesh.positions = {{.5, .5, .5}, {.5, 1.5, .5}, {2., 2., 2.}};
+    mesh.memberships = {{{0, {}}}, {{0, {}}}, {{1, {}}}};
+    mesh.triangles.push_back({{0, 1, {}}, {{{0, {}}, {0, {1, 0, 0}}, {1, {}}}}});
+    mesh.contacts.push_back({1, 2, {}});
+    const auto reduced = repartition_detail::simplifyFaces(mesh, 0., 2., nullptr);
+    ASSERT_EQ(reduced.triangles.size(), 1u);
+    ASSERT_EQ(reduced.contacts.size(), 1u);
+    const auto placed = short_link_detail::positions(reduced, reduced.triangles.front());
+    EXPECT_NEAR((placed[0] - placed[1]).r(), 4., 1e-12);
+    const auto unused = reduced.contacts.front().b;
+    ASSERT_LT(unused, reduced.positions.size());
+    EXPECT_EQ(reduced.positions[unused].a, (SurfacePoint{2., 2., 2.}.a));
+    EXPECT_EQ(reduced.memberships[unused], (std::vector<BasinImage>{{1, {}}}));
+}

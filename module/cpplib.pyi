@@ -1,4 +1,4 @@
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, TypedDict
 
 
 def GenBonds(atoms: List[Tuple[int, float, float, float]]) -> Dict[str, List[Tuple[int, int]]]:
@@ -360,42 +360,57 @@ def Cluster(cell_params: List[float],
             "hasPolymer": Boolian flag, equals True if cell contains polymer (MOF) structure
     """
     ...
-def VoronoiCalculation(cell_params: List[float], 
-                       symms: List[str], 
-                       atoms: List[Tuple[int, float, float, float]], 
-                       bools: List[bool], 
-                       cutoff: float) -> Dict[
-    "vertices":  List[Tuple[float,float,float]],
-    "edges":  List[List[int,int]],
-    "polygons":  List[Dict[
-        "vertexes": List[int],
-        "edges":  List[int],
-        "atoms":  List[int]]],
-    "polyhedra": List[Dict[
-        "vertexes": List[int],
-        "edges":  List[int],
-        "polygons":  List[int]]]]:
-    """
-        Calculate Voronoi cells.
-        Variables:
-          cell_params: List of exactly 6 cell parameters in strict order: [a, b, c, alpha, beta, gamma].
-            (a, b, c - are translation vectors (in Angstroms) and alpha, beta, gamma - are angles (in degrees)
-          symms:  SYMM-codes of structure. Should contain 'x,y,z' (equivalent) as first ([0]) symmetry - it is ignored.
-          atoms: List of Tuples of atomic type and three internal coordinates.
-            AtomType is integer, coordinates are floating point numbers.
-            example [ [1, 0.0, 0.0, 0.0], [9, 0.5, 0.5, 0.5], ... ]
-          bools: List of boolean values. Each value is True if corresponded atom should be covered with Voronoi cell.
-          cutoff: equals 6 by default 
-        Returns:
-          Dictionary with keys ["centers","vertexes", "polygons", "polyhedra"], where
-            "centers": List of Tuples (Px, Py, Pz), where
-               Px, Py, Pz: coordinates of Voronoi cell center (atom)
-            "vertexes": List of Tuples (Px, Py, Pz), where
-               Px, Py, Pz: coordinates of Voronoi cell vetrexes
-            "polygons": List of Lists, which represent polygons
-               Polygon lists consist of vertexes indexes. Lists are sorted to round order.
-            "polyhedra": List of Lists, which represent Voronoi polyhedra
-               Each polihedra list consists of polygon list indexes. Lists are unsorted.
-            Note: polyhedra and centers lists have same order.
+class VoronoiPolygon(TypedDict):
+    vertices: List[int]
+    edges: List[int]
+    atoms: List[int | None]
+    shift: Tuple[int, int, int]
+    area: float
+    solid_angle: float
+
+
+class VoronoiPolyhedron(TypedDict):
+    vertices: List[int]
+    edges: List[int]
+    polygons: List[int]
+    center: Tuple[float, float, float]
+    volume: float
+
+
+class VoronoiCells(TypedDict):
+    vertices: List[Tuple[float, float, float]]
+    edges: List[List[int]]
+    polygons: List[VoronoiPolygon]
+    polyhedra: List[VoronoiPolyhedron]
+
+
+class VoronoiSite(TypedDict):
+    index: int
+    type: int
+    point_frac: Tuple[float, float, float]
+    symmref: int
+    shift: Tuple[int, int, int]
+
+
+class VoronoiResult(TypedDict):
+    voronoi_cells: VoronoiCells
+    unit_cell: List[VoronoiSite]
+
+
+def VoronoiCalculation(cell_params: List[float],
+                       symms: List[str],
+                       atoms: List[Tuple[int, float, float, float]],
+                       bools: List[bool],
+                       cutoff: float) -> VoronoiResult:
+    """Calculate selected Voronoi cells in a periodic structure.
+
+    Cell parameters are a, b, c in angstroms and alpha, beta, gamma in
+    degrees. Each atom has an element number and three fractional
+    coordinates. Put the identity symmetry operation first. The selection
+    matches the asymmetric unit and cutoff is in angstroms.
+
+    Vertices and centers are fractional. Polygon and polyhedron vertex IDs
+    index the same vertex list. The second polygon atom is None on an
+    exterior cutoff boundary. Polygon shifts are lattice translations.
     """
     ...

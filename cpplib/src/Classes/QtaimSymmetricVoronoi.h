@@ -119,7 +119,9 @@ inline voronoi::VoronoiCell transformVoronoiCell(const voronoi::VoronoiCell& ori
         geometry::ShiftCode::ShiftPoint shift;
         for(size_t j=0;j<3;++j) {
             const double x=std::round(mapped_shift[j]);
-            if(std::abs(mapped_shift[j]-x)>1e-8||std::abs(x)>1)
+            // Both the home and neighboring placements passed the 1e-8 check
+            // independently, so their relative error can be twice as large.
+            if(std::abs(mapped_shift[j]-x)>2e-8||std::abs(x)>1)
                 throw std::runtime_error("QTAIM: symmetric neighbor shift is outside the Voronoi encoding");
             shift[j]=int8_t(x);
         }

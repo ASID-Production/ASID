@@ -123,7 +123,9 @@ inline GeometryRedistributionResult redistributeGeometry(SurfaceState& state,con
                     sum+=volume;if(!(volume>0) || !std::isfinite(volume))for(const auto& use:basin.surfaces)for(auto tid:top.surfaces[use.surface].triangles)for(auto r:top.triangles[tid].vertices)if(keep[r.vertex])bad[r.vertex]=1;}
                 const double expected=std::abs(cell.Det());if(!std::isfinite(sum) || std::abs(sum-expected)>1e-7*std::max(1.,expected))for(size_t i=0;i<n;++i)bad[i]=keep[i];}
             if(o.validate_trial){for(size_t i=0;i<n;++i)candidate.set(i,old.position(i)+(keep[i]?delta[i]:SurfacePoint{}));
-                if(!o.validate_trial(iteration+1,state,candidate,bad)){result.validation_limited=true;return result;}}
+                std::vector<uint8_t> rejected_by_diagnostic(n);
+                if(!o.validate_trial(iteration+1,state,candidate,rejected_by_diagnostic)){result.validation_limited=true;return result;}
+                for(size_t i=0;i<n;++i) bad[i]|=rejected_by_diagnostic[i];}
             size_t removed=0;for(size_t i=0;i<n;++i)if(keep[i]&&bad[i]){keep[i]=0;++removed;}result.rejected+=removed;if(!removed)break;
         }
         state.beginIteration();try{parallel(pool,n,[&](size_t i){state.writeTrial(SurfaceIndex(i),old.position(i)+(keep[i]?delta[i]:SurfacePoint{}));});state.acceptIteration();}catch(...){if(state.iterationOpen())state.rejectIteration();throw;}

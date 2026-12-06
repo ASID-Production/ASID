@@ -7,6 +7,7 @@
 #include <limits>
 #include <iterator>
 #include <memory_resource>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -73,6 +74,7 @@ inline PairMinimum findPairMinimum(const CubicSpline<>& a,const CubicSpline<>& b
         const double g1=evaluate(std::lerp(lo,hi,.75)).second;
         const double scale=std::max({std::abs(g0),std::abs(gm),std::abs(g1)});
         if(scale==0) {
+            consider(std::midpoint(lo, hi));
             const double candidate=std::clamp(middle,std::nextafter(lo,hi),std::nextafter(hi,lo));
             consider(candidate);
             continue;

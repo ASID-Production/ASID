@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <atomic>
 #include <bit>
 #include <filesystem>
 #include <fstream>
@@ -53,12 +54,19 @@ inline void validateAtoms(const IndependentTopology& top,std::span<const Snapsho
     for(size_t i=0;i<atoms.size();++i){const auto& a=atoms[i];if(a.atom!=top.shells[i].atom||a.element==0)throw std::invalid_argument("QTAIM snapshot: atom identity mismatch");
         for(size_t k=0;k<3;++k)if(!std::isfinite(a.position[k])||a.position[k]!=top.shells[i].nucleus[k])throw std::invalid_argument("QTAIM snapshot: nucleus mismatch");}
 }
+inline void validateCell(const geometry::Matrix<double>& matrix) {
+    const auto determinant = matrix.Det();
+    if (!std::isfinite(determinant) || determinant <= 0.)
+        throw std::runtime_error("QTAIM snapshot: invalid cell");
+    (void)matrix.Invert();
+}
 }
 
 // Version 1: little-endian integers and IEEE binary64, angstrom coordinates.
 // Connectivity is saved; CSR adjacency and geometric/field caches are rebuilt.
 inline void writeSurfaceSnapshot(std::ostream& out,const SurfaceSnapshot& snapshot) {
     using namespace snapshot_detail;validateMetadata(snapshot.metadata);const auto& t=snapshot.surface.topology();validateAtoms(t,snapshot.atoms);Writer w;
+    validateCell(snapshot.cell.fracToCart());
     w.text(snapshot.metadata.provenance);for(size_t k=0;k<9;++k)w.real(snapshot.cell.fracToCart()[k]);
     for(double x:{snapshot.metadata.alpha,snapshot.metadata.hm,snapshot.metadata.he,snapshot.metadata.max_scaled_flux})w.real(x);
     w.u64(snapshot.metadata.iteration);w.u64(snapshot.metadata.evaluations);w.u64(t.source_generation);w.u64(t.frame);w.u64(t.generation);
@@ -80,7 +88,7 @@ inline SurfaceSnapshot readSurfaceSnapshot(std::istream& in,const SnapshotReadLi
     if(!in.read(reinterpret_cast<char*>(payload.data()),std::streamsize(bytes))||in.peek()!=std::char_traits<char>::eof())throw std::runtime_error("QTAIM snapshot: invalid payload length");
     if(checksum(payload)!=hash)throw std::runtime_error("QTAIM snapshot: checksum mismatch");Reader r{payload};SnapshotMetadata metadata;metadata.provenance=r.text();
     std::array<double,9> matrix;for(auto& x:matrix)x=r.real();const geometry::Matrix<double> cart(matrix);
-    if(!std::isfinite(cart.Det())||cart.Det()<=0)throw std::runtime_error("QTAIM snapshot: invalid cell");const geometry::Cell<double> cell(cart);
+    validateCell(cart);const geometry::Cell<double> cell(cart);
     metadata.alpha=r.real();metadata.hm=r.real();metadata.he=r.real();metadata.max_scaled_flux=r.real();metadata.iteration=r.u64();metadata.evaluations=r.u64();validateMetadata(metadata);
     auto top=std::make_shared<IndependentTopology>();top->source_generation=r.u64();top->frame=r.u64();top->generation=r.u64();const auto basins=r.u64(),vertices=r.u64(),triangles=r.u64();
     if(!basins||!vertices||!triangles||basins>limits.max_basins||vertices>limits.max_vertices||triangles>limits.max_triangles||vertices>=invalid_surface_index||triangles>=invalid_surface_index)
@@ -109,7 +117,30 @@ inline SurfaceSnapshot loadSurfaceSnapshot(const std::filesystem::path& path,con
     std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("QTAIM snapshot: cannot open file");return readSurfaceSnapshot(in,limits);
 }
 inline void saveSurfaceSnapshot(const std::filesystem::path& path,const SurfaceSnapshot& snapshot) {
-    if(std::filesystem::exists(path))throw std::runtime_error("QTAIM snapshot: refusing to overwrite existing file");
-    std::ofstream out(path,std::ios::binary);if(!out)throw std::runtime_error("QTAIM snapshot: cannot create file");writeSurfaceSnapshot(out,snapshot);out.close();if(!out)throw std::runtime_error("QTAIM snapshot: close failed");
+    static std::atomic_uint64_t serial{0};
+    std::filesystem::path temporary_directory;
+    do {
+        temporary_directory = path.parent_path() /
+            (".qtaim-snapshot-" + std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
+    } while (!std::filesystem::create_directory(temporary_directory));
+    const auto temporary_file = temporary_directory / "snapshot";
+    const auto cleanup = [&] {
+        std::error_code ignored;
+        std::filesystem::remove(temporary_file, ignored);
+        std::filesystem::remove(temporary_directory, ignored);
+    };
+    try {
+        std::ofstream out(temporary_file, std::ios::binary);
+        if (!out) throw std::runtime_error("QTAIM snapshot: cannot create temporary file");
+        writeSurfaceSnapshot(out, snapshot);
+        out.close();
+        if (!out) throw std::runtime_error("QTAIM snapshot: close failed");
+        // A hard link publishes the complete file and fails if the name exists.
+        std::filesystem::create_hard_link(temporary_file, path);
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
 }
 } // namespace cpplib::qtaim

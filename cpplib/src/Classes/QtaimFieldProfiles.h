@@ -17,6 +17,9 @@ public:
                  const std::vector<uint32_t>& elements, const std::vector<cpplib::RadialSpline>& splines,
                  const std::vector<double>& radii)
         : lattice_(cell.fracToCart()), inverse_(cell.cartToFrac()), splines_(splines), radii_(radii.size()) {
+        if (atoms.size() != elements.size())
+            throw std::invalid_argument("QTAIM field: site and element counts differ");
+        if (atoms.empty()) return;
         double largest = 0;
         for (auto element : elements) {
             const double start = radii.at(element);
@@ -31,17 +34,17 @@ public:
         images_.initializeWithPeriodicImages(wrapped, elements, lattice_, inverse_, largest);
     }
 
+    TaperedSplineField(const cpplib::geometry::Cell<double>&, const std::vector<Point>&,
+        const std::vector<uint32_t>&, const std::vector<cpplib::RadialSpline>&&,
+        const std::vector<double>&) = delete;
+
     size_t imageCount() const { return images_.x.size(); }
 
     template<class Visitor> void visit(const Point& query,Visitor visitor) const {
         auto fractional = inverse_ * query;
         for (size_t j = 0; j < 3; ++j) fractional[j] -= std::floor(fractional[j]);
         const auto point = lattice_ * fractional;
-        const auto home = images_.getCellIndexForPoint(point);
-        const auto count = static_cast<int64_t>(images_.offset_sh.size() - 1);
-        for (const auto shift : images_.flat_shifts) {
-            const auto cell = static_cast<int64_t>(home) + shift;
-            if (cell < 0 || cell >= count) continue;
+        images_.forEachNeighborCell(point, [&](uint32_t cell) {
             for (auto at = images_.offset_sh[cell]; at < images_.offset_sh[cell + 1]; ++at) {
                 const auto i = images_.ids_sh[at];
                 const auto z = images_.spline_ids[i];
@@ -52,7 +55,7 @@ public:
                 if (r > cutoff.end) continue;
                 visitor(z, cutoff, delta, r);
             }
-        }
+        });
     }
     double density(const Point& query,bool hard=false) const {
         double result=0;

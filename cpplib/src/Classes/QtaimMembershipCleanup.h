@@ -15,6 +15,7 @@ struct SurfaceMemberships {
     uint64_t frame=0;
     std::vector<std::vector<BasinImage>> basins;
     std::vector<VertexKind> kinds;
+    std::shared_ptr<const std::vector<SurfacePoint>> sampled_positions;
 };
 struct MembershipRemoval {SurfaceIndex vertex;BasinImage basin;auto operator<=>(const MembershipRemoval&)const=default;};
 struct MembershipIssue {SurfaceIndex vertex;BasinImage basin;MembershipIssueKind kind;size_t rank;auto operator<=>(const MembershipIssue&)const=default;};
@@ -124,12 +125,22 @@ inline Location locate(const Shell& shell,const SurfacePoint& point,const Member
 inline void validate(const SurfaceState& state,const SurfaceMemberships& memberships){
     if(state.iterationOpen())throw std::logic_error("QTAIM: membership cleanup requires published coordinates");
     if(memberships.source!=state.topology()||memberships.frame!=state.frame()||memberships.basins.size()!=state.geometry().size()||memberships.kinds.size()!=state.geometry().size())throw std::invalid_argument("QTAIM: stale membership topology/frame");
+    if(!memberships.sampled_positions || memberships.sampled_positions->size()!=state.geometry().size())
+        throw std::invalid_argument("QTAIM: missing membership geometry");
+    for (size_t i = 0; i < state.geometry().size(); ++i)
+        if ((*memberships.sampled_positions)[i].a != state.geometry().position(i).a)
+            throw std::invalid_argument("QTAIM: stale membership geometry");
 }
 } // namespace membership_detail
 
 inline SurfaceMemberships collectSurfaceMemberships(const SurfaceState& state){
     if(state.iterationOpen())throw std::logic_error("QTAIM: cannot collect memberships during an iteration");
     SurfaceMemberships out;out.source=state.topology();out.frame=state.frame();const auto& top=*state.topology();out.basins.resize(top.vertices.size());
+    auto sampled_positions = std::make_shared<std::vector<SurfacePoint>>();
+    sampled_positions->reserve(state.geometry().size());
+    for (size_t i = 0; i < state.geometry().size(); ++i)
+        sampled_positions->push_back(state.geometry().position(i));
+    out.sampled_positions = std::move(sampled_positions);
     for(auto c:top.constraints)out.kinds.push_back(c.kind);
     if(!top.point_basins.empty()){out.basins=top.point_basins;for(size_t i=0;i<out.basins.size();++i)if(out.basins[i].size()>=2)out.kinds[i]=out.basins[i].size()==2?VertexKind::FaceInterior:VertexKind::JunctionNode;return out;}
     for(const auto& tri:top.triangles){const auto& key=top.surfaces[tri.surface].key;for(auto ref:tri.vertices){out.basins[ref.vertex].push_back({key.a,subtractShift({},ref.shift)});out.basins[ref.vertex].push_back({key.b,subtractShift(key.shift,ref.shift)});}}
@@ -183,6 +194,7 @@ public:
     static bool apply(SurfaceState& state,const SurfaceMemberships& memberships){
         membership_detail::validate(state,memberships);
         for(const auto& labels:memberships.basins)if(labels.size()<2)return false;
+        const auto old_memberships = collectSurfaceMemberships(state);
         auto top=std::make_shared<SurfaceTopology>(*state.topology());
         if(top->generation==UINT64_MAX)throw std::overflow_error("QTAIM: topology generation overflow");++top->generation;
         auto skeleton=top->skeleton?std::make_shared<SurfaceSkeleton>(*top->skeleton):std::make_shared<SurfaceSkeleton>();
@@ -205,7 +217,15 @@ public:
             // Old curve tags/line IDs remain as storage compatibility metadata;
             // the optimizer handles both tags with the same geometric rule.
         }
-        top->skeleton=std::move(skeleton);auto correction=state.correction();for(size_t i=0;i<correction.size();++i){correction[i].last_tangential={};correction[i].mode=memberships.basins[i].size()==2?CorrectionMode::MeshNormal:CorrectionMode::Joint;}
+        top->skeleton=std::move(skeleton);
+        auto correction=state.correction();
+        for(size_t i=0;i<correction.size();++i) {
+            const auto before=state.topology()->constraints[i], after=top->constraints[i];
+            if(before.kind==after.kind && before.owner==after.owner &&
+                old_memberships.basins[i]==memberships.basins[i]) continue;
+            correction[i].last_tangential={};
+            correction[i].mode=memberships.basins[i].size()==2?CorrectionMode::MeshNormal:CorrectionMode::Joint;
+        }
         auto geometry=state.geometry();SurfaceState candidate(top,state.cell(),std::move(geometry),state.frame(),state.resolution(),std::move(correction));state=std::move(candidate);return true;
     }
 };

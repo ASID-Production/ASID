@@ -92,6 +92,16 @@ TEST(WorkerPoolTest, EmptySerialLegacyAndConcurrentSubmissionsAreSafe) {
     run();EXPECT_EQ(completed,3000u);
 }
 
+TEST(WorkerPoolTest, CoarseWorkOnlyUsesWorkersWithScratch) {
+    WorkerPool pool(4);
+    for (size_t count : {2u, 3u, 4u, 2u, 1u}) {
+        std::vector<size_t> assigned(count, pool.size());
+        pool.parallel_for<Scratch,true>(count, [](WorkerContext& c) { return Scratch(c); },
+            [&](size_t i, Scratch& scratch) { assigned[i] = scratch.worker; }, "coarse");
+        for (auto worker : assigned) EXPECT_LT(worker, count);
+    }
+}
+
 TEST(WorkerPoolTest, AlignmentMemoryLimitsAndDestructionAreHandled) {
     struct alignas(256) Aligned {double values[32];};
     WorkerPool pool(2,{4096,1024*1024});

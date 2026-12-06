@@ -115,11 +115,17 @@ namespace cpplib::voronoi {
         }
 
         LocalIdx add(const T& obj) {
-            assert(next_ < mask_.size());
+            if (next_ >= mask_.size())
+                throw std::length_error("Voronoi: local topology capacity exceeded");
             assert(mask_[next_] == INVALID_LOCAL_ID);
             LocalIdx idx = static_cast<LocalIdx>(data_.size());
             data_.push_back(obj);
-            ids_.push_back(next_);
+            try {
+                ids_.push_back(next_);
+            } catch (...) {
+                data_.pop_back();
+                throw;
+            }
             mask_[next_] = idx;
             ++next_;
             return idx;
@@ -538,7 +544,8 @@ namespace cpplib::voronoi {
                             const std::vector<uint8_t>* selected = nullptr,
                             PlanePolicy* policy = nullptr)
         {
-            assert(!selected || selected->size() == points_frac.size());
+            if (selected && selected->size() != points_frac.size())
+                throw std::invalid_argument("Voronoi: selection must match the site count");
 
             build_failed_=true; // Includes allocation/worker failures before publication.
             periodic_=use_pbc_flag;
@@ -619,6 +626,8 @@ namespace cpplib::voronoi {
 
         void update_internal(const std::vector<PointType>& points_frac) {
             const size_t n = points_frac.size();
+            if (n > context.cells.size())
+                throw std::invalid_argument("Voronoi: more update coordinates than cells");
             const MatrixType& FtoC = context.spatial_grid().frac_to_cart();
 
             auto do_update = [&](size_t i, EmptyScratch&) {
@@ -759,7 +768,8 @@ namespace cpplib::voronoi {
             const PointType& c_min, const PointType& c_max_shifted) noexcept
         {
             const PointType mid = (c_min + c_max_shifted) * InternalFloatType(0.5);
-            const PointType n = c_max_shifted - c_min;
+            const auto displacement = c_max_shifted - c_min;
+            const auto n = displacement / std::hypot(displacement[0], displacement[1], displacement[2]);
             CanonicalPlane  p;
             p.normal = n;
             p.d = -PointType::Scalar(n, mid);
@@ -797,7 +807,6 @@ namespace cpplib::voronoi {
             cand.clear();
             grid.for_each_neighbor(static_cast<uint32_t>(atom_id),
                                    [&](const geometry::SG<InternalFloatType>::Neighbor& nb) {
-                                       if (nb.idx==atom_id && nb.shiftcode.get_code()==13) return;
                                        cand.push_back(nb);
                                    });
             std::sort(cand.begin(),cand.end(),[](const auto& a,const auto& b) {
@@ -834,6 +843,7 @@ namespace cpplib::voronoi {
 
                 CanonicalPlane bisector;
                 if constexpr (std::is_same_v<PlanePolicy,MidpointCuts>) {
+                    if (c_min.a == c_max_shifted.a) continue;
                     bisector=make_canonical_bisector(c_min,c_max_shifted);
                 } else {
                     const auto normal=c_max_shifted-c_min;
@@ -890,7 +900,7 @@ namespace cpplib::voronoi {
 
             find_plane_crossings<link_cut_cycle>(old, scratch.state, plane, plane_sign,
                                  cell.meta.center, fresh,
-                                 scratch.cross_vert, scratch.plane_verts);
+                                 scratch.cross_vert, scratch.plane_verts, scratch.vmap);
 
             rebuild_surviving_faces(old, scratch.state, scratch.vmap,
                                     scratch.cross_vert, fresh, scratch);
@@ -958,7 +968,8 @@ namespace cpplib::voronoi {
                                          const PointType& cell_center,
                                          PolyhedronData& fresh,
                                          std::pmr::vector<LocalId>& cross_vert,
-                                         std::pmr::vector<LocalId>& plane_verts)
+                                         std::pmr::vector<LocalId>& plane_verts,
+                                         const std::pmr::vector<LocalId>& vmap)
         {
             const size_t ne = old.edge.size();
             cross_vert.assign(ne, INVALID_LOCAL_ID);
@@ -966,6 +977,10 @@ namespace cpplib::voronoi {
             plane_verts.reserve(16);
 
             const auto del = static_cast<uint8_t>(VertexSide::Delete);
+            const auto on_plane = static_cast<uint8_t>(VertexSide::OnPlane);
+            if constexpr (!link_cut_cycle)
+                for (size_t i = 0; i < state.size(); ++i)
+                    if (state[i] == on_plane) plane_verts.push_back(vmap[i]);
 
             for (size_t hi = 0; hi < ne; ++hi) {
                 if (cross_vert[hi] != INVALID_LOCAL_ID) continue;
@@ -977,8 +992,7 @@ namespace cpplib::voronoi {
 
                 if (state[o_li] == del) continue;
                 if (state[n_li] != del) continue;
-                if constexpr(link_cut_cycle)
-                    if(state[o_li]==static_cast<uint8_t>(VertexSide::OnPlane))continue;
+                if (state[o_li] == on_plane) continue;
 
                 const PointType& pa = old.vert.data()[o_li].pos;
                 const PointType& pb = old.vert.data()[n_li].pos;
@@ -988,7 +1002,7 @@ namespace cpplib::voronoi {
                 const InternalFloatType sb =
                     plane_sign * canonical_side(plane, pb);
 
-                const InternalFloatType t = sa / (sa - sb);
+                const InternalFloatType t = std::clamp(sa / (sa - sb), InternalFloatType(0), InternalFloatType(1));
                 const PointType P = pa + (pb - pa) * t;
 
                 const LocalId vid = fresh.add_vertex(P, cell_center);
@@ -1277,6 +1291,7 @@ namespace cpplib::voronoi {
             ShiftCode         other_shift;
             InternalFloatType area = 0;
             InternalFloatType solid_angle = 0;
+            bool              external_boundary = false;
         };
         struct PolyhedronFused {
             PointType         center;
@@ -1551,6 +1566,7 @@ namespace cpplib::voronoi {
                       if (x.a != y.a) return x.a < y.a;
                       if (x.b != y.b) return x.b < y.b;
                       if (x.s!=y.s) return x.s<y.s;
+                      if (x.b==INVALID_ATOM_ID) return x.src_local<y.src_local;
                       return x.placement<y.placement;
                   });
         out.report.face_records = recs.size();
@@ -1584,6 +1600,10 @@ namespace cpplib::voronoi {
             cell_face_gid[ci].assign(nf, std::numeric_limits<uint32_t>::max());
 
             for (size_t li = 0; li < nf; ++li) {
+                if (fd[li]._pad & 1) {
+                    recs.push_back({ci, INVALID_ATOM_ID, 13, ci, static_cast<LocalIdx>(li), 0});
+                    continue;
+                }
                 const AtomId  oa = fd[li].other_cell;
                 const AtomId  ow = ci;
                 const uint8_t sc = fd[li].other_shift.get_code();
@@ -1605,6 +1625,7 @@ namespace cpplib::voronoi {
 
     inline size_t VoronoiFused::find_group_end(const std::vector<FaceRec>& recs, size_t i) {
         size_t j = i + 1;
+        if (recs[i].b == INVALID_ATOM_ID) return j;
         while (j < recs.size() &&
                recs[j].a == recs[i].a &&
                recs[j].b == recs[i].b &&
@@ -1660,11 +1681,12 @@ namespace cpplib::voronoi {
         pg.area = compute_face_area(merged);
 
         pg.solid_angle = compute_face_solid_angle(
-            merged, ctx.cells[recs[i].src_cell].meta.center);
+            merged, ctx.cells[pg.owner_atom].meta.center);
 
         for (size_t k = i; k < j; ++k)
             cell_face_gid[recs[k].src_cell][recs[k].src_local] = gp;
 
+        if (pg.external_boundary) return;
         validate_face_group(ctx, recs, i, j, merged,
                             min_single_count, max_single_count, gp, out);
 
@@ -1795,6 +1817,12 @@ namespace cpplib::voronoi {
         const Polygon& src_poly = src_topo.face.data()[recs[i].src_local];
 
         AtomId    owner = recs[i].src_cell;
+        if (recs[i].b == INVALID_ATOM_ID) {
+            pg.owner_atom = owner;
+            pg.other_shift = ShiftCode(13);
+            pg.external_boundary = true;
+            return;
+        }
         AtomId    other = src_poly.other_cell;
         ShiftCode shift = src_poly.other_shift;
 

@@ -14,7 +14,7 @@ inline SurfacePoint insetSeed(SurfacePoint center,SurfacePoint position,double i
     const auto radius=radial.r();
     if(!(radius>0.))throw std::invalid_argument("QTAIM: seed has no radial direction");
     const double guard=8*std::numeric_limits<double>::epsilon()*std::max(1.,center.r());
-    return center+radial*(std::max(radius-inset,.1+guard)/radius);
+    return center+radial*(std::max(radius-inset,std::min(radius,.1+guard))/radius);
 }
 
 inline LatticeShift latticeRound(SurfacePoint f) {
@@ -446,21 +446,48 @@ inline std::pair<SharedRepairMesh,double> assembleValidated(const Tessellation& 
     throw std::runtime_error("QTAIM: unable to assemble Voronoi shells: "+last);
 }
 
-inline SharedRepairMesh simplifyFaces(const SharedRepairMesh& mesh,std::span<const BasinCenter> centers,
-                              double tolerance,double h,
+inline SharedRepairMesh simplifyFaces(const SharedRepairMesh& mesh,double tolerance,double h,
                               voronoi::WorkerPool* pool,bool short_pass=false) {
     namespace fq=face_qem_detail;
+    if (mesh.triangles.empty()) return mesh;
     std::vector<InterfaceKey> groups;
-    for(const auto& t:mesh.triangles)groups.push_back(t.interface);
+    std::vector<PeriodicVertexRef> placements;
+    for (const auto& t : mesh.triangles) {
+        groups.push_back(t.interface);
+        placements.insert(placements.end(), t.vertices.begin(), t.vertices.end());
+    }
     sortUnique(groups);
+    sortUnique(placements);
+    if (placements.size() >= invalid_surface_index)
+        throw std::length_error("QTAIM: too many placed vertices for face QEM");
+
+    // Copies of the same periodic vertex must keep their relative positions,
+    // including across patches that use different placements of the seam.
+    std::vector<uint8_t> fixed_vertex(mesh.positions.size());
+    for (size_t i = 1; i < placements.size(); ++i)
+        if (placements[i - 1].vertex == placements[i].vertex)
+            fixed_vertex[placements[i].vertex] = 1;
+    for (const auto& edge : mesh.contacts)
+        fixed_vertex[edge.a] = fixed_vertex[edge.b] = 1;
+    std::vector<uint8_t> fixed;
+    fixed.reserve(placements.size());
     fq::Mesh input{};
-    const auto lattice=mesh.cell.fracToCart();
-    for(size_t k=0;k<3;++k)input.basis[k]={lattice.El(0,k),lattice.El(1,k),lattice.El(2,k)};
-    for(const auto& p:mesh.positions)input.points.push_back({p[0],p[1],p[2]});
-    for(const auto& t:mesh.triangles)input.faces.push_back({
-        {t.vertices[0].vertex,t.vertices[1].vertex,t.vertices[2].vertex},
-        static_cast<fq::Index>(std::lower_bound(groups.begin(),groups.end(),t.interface)-groups.begin())});
-    auto partition=fq::split(input);
+    input.placed = true;
+    input.points.reserve(placements.size());
+    for (const auto ref : placements) {
+        const auto p = position(mesh, ref);
+        input.points.push_back({p[0], p[1], p[2]});
+        fixed.push_back(fixed_vertex[ref.vertex]);
+    }
+    for (const auto& t : mesh.triangles) {
+        fq::Face face;
+        face.group = static_cast<fq::Index>(std::lower_bound(groups.begin(),groups.end(),t.interface)-groups.begin());
+        for (size_t k = 0; k < 3; ++k)
+            face.v[k] = static_cast<fq::Index>(
+                std::lower_bound(placements.begin(), placements.end(), t.vertices[k]) - placements.begin());
+        input.faces.push_back(face);
+    }
+    auto partition=fq::split(input,std::move(fixed));
     const auto workers=pool?std::min(pool->size(),partition.order.size()):size_t{1};
     relaxation_detail::parallel(pool,workers,[&](size_t worker,auto&) {
         for(size_t i=0;i<partition.order.size();++i) {
@@ -473,29 +500,47 @@ inline SharedRepairMesh simplifyFaces(const SharedRepairMesh& mesh,std::span<con
             patch.worker->run(0,tolerance*tolerance);
         }
     },"qtaim.repartition.face-qem");
-    const auto result=fq::combine(input,partition);
+    std::vector<fq::Index> origins;
+    const auto result=fq::combine(input,partition,origins);
     SharedRepairMesh reduced{mesh.cell};
-    for(auto p:result.points)reduced.positions.push_back({p.x,p.y,p.z});
-    auto sorted=std::vector<BasinCenter>(centers.begin(),centers.end());
-    std::sort(sorted.begin(),sorted.end(),[](auto a,auto b){return a.atom<b.atom;});
-    const auto center=[&](StableAtomId atom) {
-        return std::lower_bound(sorted.begin(),sorted.end(),atom,[](auto a,auto id){return a.atom<id;})->position;
+    std::vector<SurfaceIndex> old_to_new(mesh.positions.size(), invalid_surface_index);
+    const auto retain = [&](SurfaceIndex original) {
+        auto& next = old_to_new[original];
+        if (next != invalid_surface_index) return next;
+        next = independent_detail::index(reduced.positions.size());
+        reduced.positions.push_back(mesh.positions[original]);
+        if (original < mesh.memberships.size())
+            reduced.memberships.push_back(mesh.memberships[original]);
+        else
+            reduced.memberships.emplace_back();
+        return next;
     };
-    const CellGeometry geometry(mesh.cell);
-    for(const auto& face:result.faces) {
-        const auto key=groups[face.group];
-        std::array<PeriodicVertexRef,3> refs{};
-        const auto first=reduced.positions[face.v[0]];
-        SurfacePoint middle{};
-        for(size_t k=0;k<3;++k) {
-            const auto id=face.v[k];
-            refs[k]={id,subtractShift({},geometry.nearestShift(reduced.positions[id]-first))};
-            middle+=position(reduced,refs[k])/3.;
+    std::vector<PeriodicVertexRef> output_refs;
+    output_refs.reserve(result.points.size());
+    for (size_t i = 0; i < result.points.size(); ++i) {
+        const auto original = placements[origins[i]];
+        if (partition.fixed[origins[i]]) {
+            output_refs.push_back({retain(original.vertex), original.shift});
+        } else {
+            const auto p = result.points[i];
+            const auto [wrapped, shift] = wrap(mesh.cell.cartToFrac() * SurfacePoint{p.x, p.y, p.z});
+            output_refs.push_back({independent_detail::index(reduced.positions.size()), shift});
+            reduced.positions.push_back(mesh.cell.fracToCart() * wrapped);
+            reduced.memberships.emplace_back();
         }
-        const auto between=(center(key.a)+center(key.b)+translation(mesh.cell,key.shift))*.5;
-        const auto rebase=geometry.nearestShift(middle-between);
-        for(auto& r:refs)r.shift=subtractShift(r.shift,rebase);
-        reduced.triangles.push_back({key,refs});
+    }
+    for(const auto& face:result.faces) {
+        reduced.triangles.push_back({groups[face.group],
+            {output_refs[face.v[0]],output_refs[face.v[1]],output_refs[face.v[2]]}});
+    }
+    for (auto edge : mesh.contacts) {
+        edge.a = retain(edge.a);
+        edge.b = retain(edge.b);
+        if (edge.b < edge.a) {
+            std::swap(edge.a, edge.b);
+            edge.shift = subtractShift({}, edge.shift);
+        }
+        reduced.contacts.push_back(edge);
     }
     junction_qem_detail::compactMesh(reduced,nullptr);
     return reduced;
@@ -520,6 +565,10 @@ using RepartitionObserver=std::function<void(std::string_view,double)>;
 
 namespace repartition_detail {
 
+struct CoincidentSeedImages : std::runtime_error {
+    CoincidentSeedImages() : std::runtime_error("QTAIM: coincident periodic seed images") {}
+};
+
 template<class Cut>
 inline SharedRepairMesh buildValidatedPartition(const IndependentBasins& state,const geometry::Cell<double>& cell,
     std::span<const BasinCenter> centers,double initial_inset,double spacing,voronoi::WorkerPool* pool,
@@ -530,7 +579,16 @@ inline SharedRepairMesh buildValidatedPartition(const IndependentBasins& state,c
     for(size_t retry=0;;++retry) {
         const auto inset=initial_inset+double(retry)*inset_increment;
         auto start=Clock::now();
-        const auto raw=cut(inset);
+        std::optional<Tessellation> raw;
+        try {
+            raw.emplace(cut(inset));
+        } catch (const CoincidentSeedImages&) {
+            const auto cut_seconds=seconds(start);
+            report.voronoi_seconds+=cut_seconds;
+            if(observe)observe("seed_voronoi_rejected",cut_seconds);
+            if(retry==max_retries)throw;
+            continue;
+        }
         const auto cut_seconds=seconds(start);
         report.voronoi_seconds+=cut_seconds;
         if(observe)observe("seed_voronoi",cut_seconds);
@@ -538,7 +596,7 @@ inline SharedRepairMesh buildValidatedPartition(const IndependentBasins& state,c
         ++report.assembly_attempts;
         std::optional<std::pair<SharedRepairMesh,double>> assembled;
         try {
-            assembled=assembleValidated(raw,cell,centers,spacing);
+            assembled=assembleValidated(*raw,cell,centers,spacing);
         } catch(const std::runtime_error& error) {
             if(retry==max_retries)
                 throw std::runtime_error(std::string(error.what())+" after "+std::to_string(report.assembly_attempts)+
@@ -549,7 +607,7 @@ inline SharedRepairMesh buildValidatedPartition(const IndependentBasins& state,c
         if(observe)observe(assembled?"assembly":"assembly_rejected",assembly_seconds);
         if(!assembled)continue;
         auto [mesh,weld]=std::move(*assembled);
-        report.cutoff=raw.cutoff;
+        report.cutoff=raw->cutoff;
         report.accepted_inset=inset;
         report.weld_tolerance=weld;
         report.raw_vertices=independentVertexCount(mesh);
@@ -572,7 +630,7 @@ inline RepartitionResult repartitionSharedBasins(const IndependentBasins& state,
         [&](double attempt){return voronoiPolygons(state,cell,attempt,pool);});
     auto begin=Clock::now();
     const double face_tolerance=hm/2.;
-    auto reduced=simplifyFaces(mesh,centers,face_tolerance,hm,pool);
+    auto reduced=simplifyFaces(mesh,face_tolerance,hm,pool);
     validateBasins(reduced,centers,hm);
     report.face_tolerance=face_tolerance;
     report.face_vertices=independentVertexCount(reduced);

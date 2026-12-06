@@ -29,14 +29,30 @@ TEST(BaderRegressionTest, RefinementConvergesWithIndependentNewtonBudget) {
     PointsSoA<double> psoa;
     psoa.cartesians={-3,-3,-3,3,3,3};
     psoa.addPoint({-1.5,0,0},0,0); psoa.addPoint({1.5,0,0},1,0);
-    psoa.calculateSpatialIndexes(1); psoa.computeRuntimeFlatShifts();
+    psoa.calculateSpatialIndexes(1);
     // A large RFO stopping threshold forces immediate exit; Newton must still converge.
     for(double stop:{1.0,1e-20}) {
         CriticalPoint cp(CriticalPoint::TYPE::B,{0.02,0.01,0.01});
         cp.UpdateVal(CriticalPoint::CalculateEDinPoint(cp.pos_,psoa,splines));
-        BaderOperator::OptimizePoint(cp,psoa,splines,stop);
+        EXPECT_TRUE(BaderOperator::OptimizePoint(cp,psoa,splines,stop));
         EXPECT_LT(cp.value_.getGradSq(),1e-12);
         EXPECT_LT(cp.pos_.r(),1e-6);
         EXPECT_EQ(cp.type_,CriticalPoint::TYPE::B);
     }
+}
+TEST(BaderRegressionTest, FlatFieldIsNotANuclearCriticalPoint) {
+    PointsSoA<double> grid;
+    CriticalPoint cp(CriticalPoint::TYPE::B, {0, 0, 0});
+    EXPECT_FALSE(BaderOperator::OptimizePoint(cp, grid, {}, 1e-12));
+}
+TEST(BaderRegressionTest, DensityNeighborhoodDoesNotWrapIntoOtherRows) {
+    PointsSoA<double> grid;
+    grid.cartesians = {0, 0, 0, 1, 1, 1};
+    grid.calculateSpatialIndexes(1);
+    std::vector<uint32_t> cells;
+    grid.forEachNeighborCell({0, 0, 0}, [&](auto cell) { cells.push_back(cell); });
+    std::sort(cells.begin(), cells.end());
+    EXPECT_EQ(cells, (std::vector<uint32_t>{0,1,2,3,4,5,6,7}));
+    grid.cartesians = {0, 0, 0, 2000, 2000, 2000};
+    EXPECT_THROW(grid.calculateSpatialIndexes(1), std::length_error);
 }

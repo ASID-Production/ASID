@@ -85,4 +85,5 @@ TEST(SplinesTest, TinyRadiusDoesNotUnderflowToCenter) {
     EXPECT_TRUE(std::isfinite(value.hess.El(0,0)));
     const auto center=radial.evaluate({0,0,0});
     for(int i=0;i<3;++i) EXPECT_NEAR(value.hess.El(i,i),center.hess.El(i,i),1e-12);
+    EXPECT_NEAR(value.grad[0] / 1e-200, center.hess.El(0,0), 1e-12);
 }

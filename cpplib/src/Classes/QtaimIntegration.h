@@ -206,6 +206,7 @@ public:
     StableAtomId atom()const noexcept{return atom_;}
     uint64_t generation()const noexcept{return generation_;}
     double signedMeshVolume()const noexcept{return signed_volume_;}
+    bool hasValidatedClosure()const noexcept{return checked_closed_;}
     // The ray is followed beyond the shell, where the point is known to be outside.
     BasinPointLocation locateFromExterior(const SurfacePoint& point)const {
         if(!checked_closed_||!integration_detail::finite(point))
@@ -249,7 +250,7 @@ public:
     }
 };
 
-enum class IntegrationStatus { Success, MissingBoundary, RayBudgetExceeded, EvaluationLimit, InvalidField, RadialNotConverged };
+enum class IntegrationStatus { Success, MissingBoundary, RayBudgetExceeded, EvaluationLimit, InvalidField, RadialNotConverged, NucleusOutside };
 struct PreparedBasinIntegral {
     StableAtomId atom=0;uint64_t generation=0;SurfacePoint nucleus;
     std::optional<AngularQuadrature> angular; // Immutable nodes are shared across basins and radial levels.
@@ -260,6 +261,12 @@ struct PreparedBasinIntegral {
 inline PreparedBasinIntegral prepareBasinIntegral(const BasinBoundary& boundary,const AngularQuadrature& angular,
     voronoi::WorkerPool* pool=nullptr,size_t max_triangle_tests=30000000) {
     PreparedBasinIntegral result;result.atom=boundary.atom();result.generation=boundary.generation();result.nucleus=boundary.nucleus();result.signed_mesh_volume=boundary.signedMeshVolume();
+    if(boundary.hasValidatedClosure() && boundary.locateFromExterior(result.nucleus)!=BasinPointLocation::Inside) {
+        result.status=IntegrationStatus::NucleusOutside;
+        return result;
+    }
+    // Each radial interval runs from the nucleus to the first intersection.
+    // A later re-entry does not contribute to this integral.
     result.angular=angular;const auto n=angular.nodes().size();result.rays.resize(n);
     integration_detail::parallel(pool,n,[&](size_t i){result.rays[i]=boundary.firstIntersection(angular.nodes()[i].direction,max_triangle_tests/n+(i<max_triangle_tests%n));},"qtaim.integrate.boundary");
     integration_detail::Sum volume;

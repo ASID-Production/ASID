@@ -126,7 +126,8 @@ namespace cpplib {
 		std::vector<uint32_t> offset_sh;
 
 		BoundsArray<T> cartesians;
-		std::array<uint32_t, 3> grid_dim;
+		std::array<uint32_t, 3> grid_dim{};
+		std::array<double, 3> grid_origin{};
 		T one_over_period = T(1);
 
 
@@ -157,25 +158,7 @@ namespace cpplib {
 		}
 
 
-		static constexpr auto p_near = unrollPositions<char>();
-		std::array<int32_t, TOTAL_SHIFTS> flat_shifts;
-
-
-		void computeRuntimeFlatShifts() {
-
-			const int32_t s_x = 1;
-			const int32_t s_y = static_cast<int32_t>(grid_dim[0]);
-			const int32_t s_z = s_y * static_cast<int32_t>(grid_dim[1]);
-
-			for (size_t i = 0; i < TOTAL_SHIFTS; ++i) {
-				int32_t dx = static_cast<int32_t>(p_near[i][0]);
-				int32_t dy = static_cast<int32_t>(p_near[i][1]);
-				int32_t dz = static_cast<int32_t>(p_near[i][2]);
-
-				flat_shifts[i] = dz * s_z + dy * s_y + dx * s_x;
-			}
-		}
-
+		static constexpr auto p_near = unrollPositions<int32_t>();
 
 		PointsSoA() = default;
 		void reserve(size_t capacity) {
@@ -198,71 +181,49 @@ namespace cpplib {
 			voron_ids.push_back(voron_id);
 			spline_ids.push_back(spine_id);
 		}
-		void calculateSpatialIndexes(T one_over_period_in) {
-			const uint32_t size = static_cast<uint32_t>(x.size());
-			one_over_period = one_over_period_in;
+		void calculateSpatialIndexes(T inverse_period) {
+			if (!std::isfinite(inverse_period) || inverse_period <= 0)
+				throw std::invalid_argument("Density grid: invalid bucket size");
+			constexpr auto limit = std::numeric_limits<uint32_t>::max() - 1;
+			if (x.size() > limit)
+				throw std::length_error("Density grid: too many images");
 
-			// 1. Cleanup and reservation
-			ix.clear(); ix.reserve(size);
-			iy.clear(); iy.reserve(size);
-			iz.clear(); iz.reserve(size);
+			uint32_t total_cells = 1;
+			for (size_t k = 0; k < 3; ++k) {
+				const double first = std::floor(double(cartesians[k]) * inverse_period);
+				const double last = std::ceil(double(cartesians[k + 3]) * inverse_period);
+				const double count = last - first + 1.;
+				if (!std::isfinite(count) || count < 1. || count > limit / total_cells)
+					throw std::length_error("Density grid: too many buckets");
+				grid_origin[k] = first;
+				grid_dim[k] = static_cast<uint32_t>(count);
+				total_cells *= grid_dim[k];
+			}
+			one_over_period = inverse_period;
 
-			const int32_t min_fx = static_cast<int32_t>(std::floor(cartesians[0] * one_over_period));
-			const int32_t min_fy = static_cast<int32_t>(std::floor(cartesians[1] * one_over_period));
-			const int32_t min_fz = static_cast<int32_t>(std::floor(cartesians[2] * one_over_period));
-
-			// Fill dim sizes
-			grid_dim[0] = static_cast<uint32_t>(static_cast<int32_t>(std::ceil(cartesians[3] * one_over_period)) - min_fx + 1);
-			grid_dim[1] = static_cast<uint32_t>(static_cast<int32_t>(std::ceil(cartesians[4] * one_over_period)) - min_fy + 1);
-			grid_dim[2] = static_cast<uint32_t>(static_cast<int32_t>(std::ceil(cartesians[5] * one_over_period)) - min_fz + 1);
-
-			const uint32_t grid_x = grid_dim[0];
-			const uint32_t grid_xy = grid_x * grid_dim[1];
-
-			uint32_t total_cells = grid_dim[0] * grid_dim[1] * grid_dim[2];
-
-			// Fill offset_sh[] with zeros. Size = total_cells + 1
-			offset_sh.assign(total_cells + 1, 0);
-
+			const auto size = x.size();
+			ix.resize(size);
+			iy.resize(size);
+			iz.resize(size);
+			offset_sh.assign(static_cast<size_t>(total_cells) + 1, 0);
 			std::vector<uint32_t> particle_cell_ids;
 			particle_cell_ids.reserve(size);
-
-
-			// 2. Counting particles in boxes
-			for (uint32_t i = 0; i < size; ++i) {
-				int32_t fx = static_cast<int32_t>(std::floor(x[i] * one_over_period));
-				int32_t fy = static_cast<int32_t>(std::floor(y[i] * one_over_period));
-				int32_t fz = static_cast<int32_t>(std::floor(z[i] * one_over_period));
-
-				uint32_t local_ix = static_cast<uint32_t>(std::clamp(fx - min_fx, 0, static_cast<int32_t>(grid_dim[0]) - 1));
-				uint32_t local_iy = static_cast<uint32_t>(std::clamp(fy - min_fy, 0, static_cast<int32_t>(grid_dim[1]) - 1));
-				uint32_t local_iz = static_cast<uint32_t>(std::clamp(fz - min_fz, 0, static_cast<int32_t>(grid_dim[2]) - 1));
-
-				ix.push_back(local_ix);
-				iy.push_back(local_iy);
-				iz.push_back(local_iz);
-
-				// Calculate flat index (3D -> 1D)
-				uint32_t cell_id = local_iz * grid_xy + local_iy * grid_x + local_ix;
-				particle_cell_ids.push_back(cell_id);
-
-				offset_sh[cell_id + 1]++;
+			for (size_t i = 0; i < size; ++i) {
+				const auto cell = cellCoordinates({x[i], y[i], z[i]});
+				ix[i] = cell[0];
+				iy[i] = cell[1];
+				iz[i] = cell[2];
+				const auto id = flatten(cell[0], cell[1], cell[2]);
+				particle_cell_ids.push_back(id);
+				++offset_sh[id + 1];
 			}
+			for (uint32_t i = 1; i <= total_cells; ++i)
+				offset_sh[i] += offset_sh[i - 1];
 
-			// 3. Finalising offset array and creating a copy
-			for (uint32_t c = 1; c <= total_cells; ++c) {
-				offset_sh[c] += offset_sh[c - 1];
-			}
-			std::vector<uint32_t> current_offsets = offset_sh;
-
-			// 4. Filling ids_sh
+			auto current_offsets = offset_sh;
 			ids_sh.resize(size);
-			for (uint32_t i = 0; i < size; ++i) {
-				uint32_t cell_id = particle_cell_ids[i];
-				uint32_t dest_idx = current_offsets[cell_id];
-				ids_sh[dest_idx] = i;
-				current_offsets[cell_id]++;
-			}
+			for (size_t i = 0; i < size; ++i)
+				ids_sh[current_offsets[particle_cell_ids[i]]++] = static_cast<uint32_t>(i);
 		}
 
 		template<typename AtomType>
@@ -271,6 +232,8 @@ namespace cpplib {
 										  const geometry::Matrix<T>& mat_FracToCart,
 										  const geometry::Matrix<T>& mat_CartToFrac,
 										  T cutoff) {
+			if (base_fractional_points.size() != base_spline_ids.size() || !std::isfinite(cutoff) || cutoff <= 0)
+				throw std::invalid_argument("Density images: invalid site counts or cutoff");
 			BoundsArray<int32_t> frac_bounds = getBoundsFrac(mat_CartToFrac, cutoff);
 			getBoundsCart(mat_FracToCart, frac_bounds);
 
@@ -281,9 +244,15 @@ namespace cpplib {
 			int32_t max_j = frac_bounds[4];
 			int32_t max_k = frac_bounds[5];
 
-			size_t num_images = (max_i - min_i) * (max_j - min_j) * (max_k - min_k);
-			size_t base_points_count = base_fractional_points.size();
-			size_t total_estimated_points = base_points_count * num_images;
+			const size_t base_points_count = base_fractional_points.size();
+			constexpr auto limit = std::numeric_limits<uint32_t>::max() - 1;
+			size_t total_estimated_points = base_points_count;
+			for (size_t k = 0; k < 3; ++k) {
+				const auto images = static_cast<uint64_t>(int64_t(frac_bounds[k + 3]) - frac_bounds[k]);
+				if (total_estimated_points > limit / images)
+					throw std::length_error("Density images: too many periodic sites");
+				total_estimated_points *= static_cast<size_t>(images);
+			}
 
 			this->reserve(total_estimated_points);
 			x.clear(); y.clear(); z.clear();
@@ -316,7 +285,6 @@ namespace cpplib {
 			}
 
 			calculateSpatialIndexes(NEIGHBORHOOD_RADIUS / cutoff);
-			computeRuntimeFlatShifts();
 		}
 
 
@@ -327,11 +295,13 @@ namespace cpplib {
 				auto comp_y = mat_CartToFrac.El(i, 1);
 				auto comp_z = mat_CartToFrac.El(i, 2);
 
-				auto row_length = std::sqrt(comp_x * comp_x + comp_y * comp_y + comp_z * comp_z);
-				T delta = cutoff * row_length;
+				const double delta = cutoff * std::hypot(comp_x, comp_y, comp_z);
+				const double extent = std::ceil(1. + delta);
+				if (!std::isfinite(extent) || extent > std::numeric_limits<int32_t>::max())
+					throw std::length_error("Density images: periodic bounds exceed the index range");
 
 				indexes[i] = static_cast<int32_t>(std::floor(-delta));
-				indexes[i + 3] = static_cast<int32_t>(std::ceil(static_cast<T>(1.0) + delta));
+				indexes[i + 3] = static_cast<int32_t>(extent);
 			}
 			return indexes;
 		}
@@ -356,55 +326,33 @@ namespace cpplib {
 			}
 		}
 
-		std::array<int32_t, TOTAL_SHIFTS> generateFlatOffsets() const {
-
-			std::array<int32_t, TOTAL_SHIFTS>  flatOffsets;
-
-			const int32_t s_y = static_cast<int32_t>(grid_dim[0]);
-			const int32_t s_z = s_y * static_cast<int32_t>(grid_dim[1]);
-
-			size_t i = 0;
-
-			constexpr int32_t pos_n = static_cast<int32_t>(NEIGHBORHOOD_RADIUS);
-			constexpr int32_t neg_n = -static_cast<int32_t>(NEIGHBORHOOD_RADIUS);
-
-			for (int32_t dz = neg_n; dz <= pos_n; ++dz) {
-				int32_t offset_z = dz * s_z;
-
-				for (int32_t dy = neg_n; dy <= pos_n; ++dy) {
-					int32_t offset_zy = offset_z + (dy * s_y);
-
-					for (int32_t dx = neg_n; dx <= pos_n; ++dx) {
-						int32_t final_offset = offset_zy + dx;
-						flatOffsets[i] = final_offset;
-						i++;
-					}
-				}
+		std::array<uint32_t, 3> cellCoordinates(const PointType& point) const {
+			std::array<uint32_t, 3> coordinates{};
+			for (size_t k = 0; k < 3; ++k) {
+				if (!std::isfinite(point[k]))
+					throw std::invalid_argument("Density grid: nonfinite point");
+				const double index = std::floor(double(point[k]) * one_over_period) - grid_origin[k];
+				coordinates[k] = static_cast<uint32_t>(std::clamp(index, 0., double(grid_dim[k] - 1)));
 			}
-
-			return flatOffsets;
+			return coordinates;
 		}
 
-		uint32_t getCellIndexForPoint(T point_x, T point_y, T point_z) const {
-			const int32_t min_fx = static_cast<int32_t>(std::floor(cartesians[0] * one_over_period));
-			const int32_t min_fy = static_cast<int32_t>(std::floor(cartesians[1] * one_over_period));
-			const int32_t min_fz = static_cast<int32_t>(std::floor(cartesians[2] * one_over_period));
-
-			int32_t fx = static_cast<int32_t>(std::floor(point_x * one_over_period));
-			int32_t fy = static_cast<int32_t>(std::floor(point_y * one_over_period));
-			int32_t fz = static_cast<int32_t>(std::floor(point_z * one_over_period));
-
-			uint32_t local_ix = static_cast<uint32_t>(std::clamp(fx - min_fx, 0, static_cast<int32_t>(grid_dim[0]) - 1));
-			uint32_t local_iy = static_cast<uint32_t>(std::clamp(fy - min_fy, 0, static_cast<int32_t>(grid_dim[1]) - 1));
-			uint32_t local_iz = static_cast<uint32_t>(std::clamp(fz - min_fz, 0, static_cast<int32_t>(grid_dim[2]) - 1));
-
-			const uint32_t grid_x = grid_dim[0];
-			const uint32_t grid_xy = grid_x * grid_dim[1];
-
-			return local_iz * grid_xy + local_iy * grid_x + local_ix;
+		uint32_t flatten(uint32_t x, uint32_t y, uint32_t z) const noexcept {
+			return (z * grid_dim[1] + y) * grid_dim[0] + x;
 		}
-		inline uint32_t getCellIndexForPoint(const PointType& point) const {
-			return getCellIndexForPoint(point[0], point[1], point[2]);
+
+		template<class Visitor>
+		void forEachNeighborCell(const PointType& point, Visitor&& visit) const {
+			if (offset_sh.empty()) return;
+			const auto home = cellCoordinates(point);
+			for (const auto& shift : p_near) {
+				const int64_t x = int64_t(home[0]) + shift[0];
+				const int64_t y = int64_t(home[1]) + shift[1];
+				const int64_t z = int64_t(home[2]) + shift[2];
+				if (x < 0 || y < 0 || z < 0 || x >= grid_dim[0] || y >= grid_dim[1] || z >= grid_dim[2])
+					continue;
+				visit(flatten(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z)));
+			}
 		}
 
 
@@ -448,35 +396,14 @@ namespace cpplib {
 											   const std::vector<RadialSpline>& splines) {
 			TripleDouble result;
 
-			const uint32_t home_cell = psoa.getCellIndexForPoint(point);
-			const uint32_t total_cells = static_cast<uint32_t>(psoa.offset_sh.size() - 1);
-
-			int total_splines = 0;
-			int zero_splines = 0;
-
-			for (int32_t shift:psoa.flat_shifts) {
-				int64_t cell_idx = static_cast<int64_t>(home_cell) + shift;
-				if (cell_idx < 0 || cell_idx >= static_cast<int64_t>(total_cells))
-					continue;
-
-				uint32_t start = psoa.offset_sh[cell_idx];
-				uint32_t end = psoa.offset_sh[cell_idx + 1];
-
-				for (uint32_t idx = start; idx < end; ++idx) {
-					uint32_t atom_i = psoa.ids_sh[idx];
-
-					PointType delta(point[0] - psoa.x[atom_i],
-									point[1] - psoa.y[atom_i],
-									point[2] - psoa.z[atom_i]);
-
-					uint32_t spline_id = psoa.spline_ids[atom_i];
-					auto TD = splines[spline_id].evaluate(delta);
-					if (TD.val < 1.0e-10)
-						zero_splines++;
-					result += TD;
-					total_splines++;
+			psoa.forEachNeighborCell(point, [&](uint32_t cell) {
+				for (uint32_t idx = psoa.offset_sh[cell]; idx < psoa.offset_sh[cell + 1]; ++idx) {
+					const uint32_t atom = psoa.ids_sh[idx];
+					const PointType delta(point[0] - psoa.x[atom],
+						point[1] - psoa.y[atom], point[2] - psoa.z[atom]);
+					result += splines[psoa.spline_ids[atom]].evaluate(delta);
 				}
-			}
+			});
 
 			return result;
 		}
@@ -788,10 +715,12 @@ namespace cpplib {
 			std::vector<CriticalPoint> result;
 			result.reserve(vf.vertices.size() + vf.edges.size() + vf.polygons.size());
 
-			auto add_candidate = [&](const PointType& p, CriticalPoint::TYPE t) {
-				value_type x = p.a[0] - std::floor(p.a[0]);
-				value_type y = p.a[1] - std::floor(p.a[1]);
-				value_type z = p.a[2] - std::floor(p.a[2]);
+			const auto cartToFrac = fracToCart.Invert();
+			auto add_candidate = [&](const PointType& cartesian, CriticalPoint::TYPE t) {
+				const auto fractional = cartToFrac * cartesian;
+				value_type x = fractional[0] - std::floor(fractional[0]);
+				value_type y = fractional[1] - std::floor(fractional[1]);
+				value_type z = fractional[2] - std::floor(fractional[2]);
 
 				if (x >= 1.0 - EPS) x = 0.0;
 				if (y >= 1.0 - EPS) y = 0.0;
@@ -801,10 +730,11 @@ namespace cpplib {
 
 			// 1. Type B (Bond)
 			for (const auto& poly : vf.polygons) {
+				if (poly.external_boundary) continue;
 
 				PointType center = (vf.polyhedra[poly.owner_atom].center +
 									vf.polyhedra[poly.other_atom].center +
-									poly.other_shift.get_shift()) * 0.5;
+									fracToCart * poly.other_shift.get_shift()) * 0.5;
 				add_candidate(center, CriticalPoint::TYPE::B);
 			}
 			// 2. Type R (Ring)
@@ -824,14 +754,7 @@ namespace cpplib {
 			return result;
 		}
 
-		static inline CriticalPoint::TYPE calculateType(CriticalPoint& cp) {
-			auto eigen = cp.value_.hess.EigenvaluesAndVectors();
-			return static_cast<CriticalPoint::TYPE>(static_cast<int>(eigen.values[0] > 0) +
-													static_cast<int>(eigen.values[1] > 0) +
-													static_cast<int>(eigen.values[2] > 0));
-		}
-
-		static void OptimizePoint(CriticalPoint& cp, const PointsSoA<value_type>& psoa,
+		static bool OptimizePoint(CriticalPoint& cp, const PointsSoA<value_type>& psoa,
                                   const std::vector<RadialSpline>& ElectronDensitySplines, value_type end_sq) {
 
 			constexpr value_type SHRINK_FACTOR = 0.7071067811865475;
@@ -873,19 +796,30 @@ namespace cpplib {
 				cp.UpdateVal(CriticalPoint::CalculateEDinPoint(next_point, psoa, ElectronDensitySplines));
 			}
 			constexpr int max_newton_iterations = 16;
-            for (int n = 0; n < max_newton_iterations && cp.value_.getGradSq() > 1e-12; ++n) {
+			constexpr value_type gradient_tolerance_sq = 1e-12;
+            for (int n = 0; n < max_newton_iterations && cp.value_.getGradSq() > gradient_tolerance_sq; ++n) {
 				PointType next_point = cp.NewtonRaphsonPredict();
+				if (next_point.a == cp.pos_.a) break;
 				cp.UpdatePos(next_point);
 				cp.UpdateVal(CriticalPoint::CalculateEDinPoint(next_point, psoa, ElectronDensitySplines));
 			}
-			auto rank = calculateType(cp);
-			if (rank != cp.type_) {
-				cp.type_ = rank;
+			if (!std::isfinite(cp.value_.val) || !(cp.value_.getGradSq() <= gradient_tolerance_sq))
+				return false;
+			const auto eigen = cp.value_.hess.EigenvaluesAndVectors();
+			const auto scale = std::max({std::abs(eigen.values[0]),
+				std::abs(eigen.values[1]), std::abs(eigen.values[2])});
+			const auto threshold = std::numeric_limits<value_type>::epsilon() * scale;
+			int positive = 0;
+			for (const auto lambda : eigen.values) {
+				if (!std::isfinite(lambda) || std::abs(lambda) <= threshold)
+					return false;
+				positive += lambda > 0;
 			}
-			return;
+			cp.type_ = static_cast<CriticalPoint::TYPE>(positive);
+			return true;
 		}
-        static void OptimizePoint(CriticalPoint& cp, const PointsSoA<value_type>& psoa, value_type end_sq) {
-            OptimizePoint(cp, psoa, ElectronDensity::instance().splines(), end_sq);
+        static bool OptimizePoint(CriticalPoint& cp, const PointsSoA<value_type>& psoa, value_type end_sq) {
+            return OptimizePoint(cp, psoa, ElectronDensity::instance().splines(), end_sq);
         }
 
 		static std::string criticalPointsToPDB_fast(const std::vector<CriticalPoint>& cps) {
@@ -931,8 +865,10 @@ namespace cpplib {
 			const std::string data = criticalPointsToPDB_fast(cps);
 
 			std::ofstream file(filename, std::ios::binary);
-
+			if (!file) throw std::runtime_error(std::string("FindCP: cannot open ") + filename);
 			file.write(data.data(), data.size());
+			file.close();
+			if (!file) throw std::runtime_error(std::string("FindCP: cannot write ") + filename);
 		}
 		static void deleteAllDublicates(std::vector<CriticalPoint>& cps, value_type eps) {
 			value_type eps_sq = eps * eps;

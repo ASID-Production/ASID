@@ -103,6 +103,13 @@ AdaptiveFirstShell advance(IndependentBasins& shell,const Field& field,double h0
         result.steps.push_back(report);
         if(confirmed!=3)continue;
         if(h1<h0) {
+            for (size_t i = 0; i < n; ++i) {
+                const auto point = shell.positions()[i];
+                samples[i] = {point, field(point), true};
+                if (!finite(samples[i].value))
+                    throw std::runtime_error(basinFailure(result.atom,"nonfinite transition field"));
+            }
+            result.field_evaluations += n;
             IndependentMeshOptions mesh;
             mesh.rounds=96;
             const IndependentMeshEditor::MidpointDensity midpoint=[&](std::span<const SurfacePoint> positions,std::span<double> rho) {
@@ -141,6 +148,7 @@ std::vector<AdaptiveFirstShell> runAdaptiveFirstStage(IndependentBasins& state,c
         auto topology=std::make_shared<IndependentTopology>();
         topology->frame=original.frame;
         topology->source_generation=original.source_generation;
+        topology->generation=original.generation;
         std::vector<SurfacePoint> points;
         appendShell(*topology,points,state,shell);
         independent_detail::adjacency(*topology);
@@ -170,7 +178,11 @@ std::vector<AdaptiveFirstShell> runAdaptiveFirstStage(IndependentBasins& state,c
     topology->frame=original.frame;
     topology->source_generation=original.source_generation;
     std::vector<SurfacePoint> points;
-    for(const auto& source:shells)appendShell(*topology,points,source,source.topology().shells.front());
+    topology->generation=original.generation;
+    for(const auto& source:shells) {
+        topology->generation=std::max(topology->generation,source.topology().generation);
+        appendShell(*topology,points,source,source.topology().shells.front());
+    }
     independent_detail::adjacency(*topology);
     state=IndependentBasins(std::move(topology),std::move(points));
     return reports;

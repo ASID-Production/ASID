@@ -29,3 +29,14 @@ TEST(QtaimRemeshingTest, PreparationFlipOnlyModeNeverAddsOrMergesPoints){
     auto s=quad({-.99,.001,0},{-.99,-.001,0});auto options=openOptions();options.split_long_edges=false;const auto old=s.topology();const auto result=remeshSurface(s,options);
     EXPECT_EQ(result.splits,0u);EXPECT_EQ(result.collapses,0u);EXPECT_FALSE(result.changed());EXPECT_EQ(s.topology(),old);EXPECT_EQ(s.geometry().size(),4u);
 }
+TEST(QtaimRemeshingTest, PreparationCanFlipWithSplittingDisabled) {
+    auto s=quad({0,.5,0},{0,-.5,0});
+    auto options=openOptions();
+    options.split_long_edges=false;
+    options.maximum_shape_ratio=1.5;
+    const auto result=remeshSurface(s,options);
+    EXPECT_EQ(result.flips,1u);
+    EXPECT_EQ(result.splits,0u);
+    EXPECT_EQ(result.collapses,0u);
+    EXPECT_EQ(s.geometry().size(),4u);
+}

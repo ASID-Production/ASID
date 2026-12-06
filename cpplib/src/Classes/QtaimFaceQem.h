@@ -59,6 +59,7 @@ struct Mesh {
     std::vector<Vec> points;
     std::vector<Face> faces;
     std::array<Vec,3> basis{};
+    bool placed = false;
 };
 struct Vertex {
     Vec p;
@@ -86,6 +87,7 @@ struct ShortEdgePassTiming {
 class Simplifier {
     const Vec box;
     const std::array<Vec,3> basis;
+    const bool placed;
     std::array<Vec,3> inverse{};
     std::vector<Vertex> vertices;
     std::vector<Face> faces;
@@ -117,6 +119,7 @@ class Simplifier {
         return {dot(p,inverse[0]),dot(p,inverse[1]),dot(p,inverse[2])};
     }
     Vec periodic(Vec d) const {
+        if (placed) return d;
         if(box.x==0) {
             const auto frac=fractional(d);
             const Vec f{frac.x-std::nearbyint(frac.x),frac.y-std::nearbyint(frac.y),frac.z-std::nearbyint(frac.z)};
@@ -141,6 +144,7 @@ class Simplifier {
                 d.z-box.z*std::nearbyint(d.z/box.z)};
     }
     Vec wrap(Vec d) const {
+        if (placed) return d;
         if(box.x==0) {
             const auto f=fractional(d);
             return cartesian({f.x-std::floor(f.x),f.y-std::floor(f.y),f.z-std::floor(f.z)});
@@ -285,12 +289,12 @@ class Simplifier {
 public:
     explicit Simplifier(const Mesh& mesh,std::span<const uint8_t> fixed={},bool useRms=false,double maxCollapseLength=INFINITY,
                         bool short_pass=false)
-        :box(mesh.box),basis(mesh.basis),vertices(mesh.points.size()),faces(mesh.faces),alive(faces.size(),1),
+        :box(mesh.box),basis(mesh.basis),placed(mesh.placed),vertices(mesh.points.size()),faces(mesh.faces),alive(faces.size(),1),
          touchedAt(vertices.size()),remaining(static_cast<Index>(vertices.size())),
          preservePinnedEdges(!fixed.empty()),useRmsError(useRms),maxCollapseLengthSquared(maxCollapseLength*maxCollapseLength) {
         if(short_pass&&std::isfinite(maxCollapseLength))
             shortEdgeLimitSquared=.0001*maxCollapseLengthSquared;
-        if(box.x==0) {
+        if(!placed && box.x==0) {
             const auto determinant=dot(basis[0],cross(basis[1],basis[2]));
             if(!std::isfinite(determinant)||std::abs(determinant)<1e-12)throw std::runtime_error("Invalid cell basis");
             for(size_t i=0;i<3;++i)inverse[i]=cross(basis[(i+1)%3],basis[(i+2)%3])*(1/determinant);
@@ -303,6 +307,7 @@ public:
     Mesh extract(std::vector<Index>& origin) const {
         Mesh result{box};
         result.basis=basis;
+        result.placed=placed;
         std::vector<Index> remap(vertices.size());
         origin.clear();
         for(Index i=0;i<vertices.size();++i) if(vertices[i].active) {
@@ -404,8 +409,9 @@ struct Partition {
     size_t fixedCount{};
 };
 
-inline Partition split(const Mesh& input) {
+inline Partition split(const Mesh& input, std::vector<uint8_t> fixed = {}) {
     Partition result;
+    result.fixed = std::move(fixed);
     result.fixed.resize(input.points.size());
     constexpr Index unset=~Index{0};
     std::vector<Index> group(input.points.size(),unset);
@@ -419,7 +425,7 @@ inline Partition split(const Mesh& input) {
     }
     result.fixedCount=std::count(result.fixed.begin(),result.fixed.end(),uint8_t{1});
     result.patches.resize(patchCount);
-    for(Patch& p:result.patches){p.mesh.box=input.box;p.mesh.basis=input.basis;}
+    for(Patch& p:result.patches){p.mesh.box=input.box;p.mesh.basis=input.basis;p.mesh.placed=input.placed;}
     for(const auto& f:input.faces) result.patches[f.group].mesh.faces.push_back(f);
     std::vector<Index> localId(input.points.size(),unset);
     for(Patch& patch:result.patches) {
@@ -444,13 +450,16 @@ inline Partition split(const Mesh& input) {
     return result;
 }
 
-inline Mesh combine(const Mesh& input,const Partition& partition) {
+inline Mesh combine(const Mesh& input,const Partition& partition,std::vector<Index>& origins) {
     Mesh output{input.box};
     output.basis=input.basis;
+    output.placed=input.placed;
+    origins.clear();
     std::vector<Index> shared(input.points.size());
     for(Index i=0;i<input.points.size();++i) if(partition.fixed[i]) {
         shared[i]=static_cast<Index>(output.points.size());
         output.points.push_back(input.points[i]);
+        origins.push_back(i);
     }
     std::vector<Index> origin,mapping;
     for(const Patch& patch:partition.patches) {
@@ -462,6 +471,7 @@ inline Mesh combine(const Mesh& input,const Partition& partition) {
             else {
                 mapping[i]=static_cast<Index>(output.points.size());
                 output.points.push_back(local.points[i]);
+                origins.push_back(global);
             }
         }
         for(Face f:local.faces) {

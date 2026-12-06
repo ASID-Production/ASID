@@ -6,10 +6,12 @@ namespace cpplib::qtaim {
 struct OuterEnvelopeOptions {
     StarCleanupOptions geometry;
     size_t max_triangle_pairs=10000000,max_fragments=200000,max_generated_points=200000;
-    void validate()const {geometry.validate();if(!max_triangle_pairs||!max_fragments||!max_generated_points)throw std::invalid_argument("QTAIM: invalid outer envelope budgets");}
+    size_t max_reconstruction_checks=10000000;
+    void validate()const {geometry.validate();if(!max_triangle_pairs||!max_fragments||!max_generated_points||!max_reconstruction_checks)throw std::invalid_argument("QTAIM: invalid outer envelope budgets");}
 };
 struct OuterEnvelopeResult : StarCleanupResult {
     size_t removed_triangles=0,clipped_triangles=0,added_points=0,candidate_pairs=0,radial_aliases=0,retained_original_triangles=0;
+    size_t reconstruction_checks=0;
     std::vector<SurfaceIndex> removed_source_triangles,clipped_source_triangles;
 };
 namespace outer_envelope_detail {
@@ -77,19 +79,31 @@ inline bool subtractShadow(std::vector<Polygon>& fragments,const AngularTriangle
     fragments=std::move(result);return true;
 }
 struct ShellResult {std::vector<SurfacePoint> points;std::vector<SurfaceIndex> sources;std::vector<double> spacing;std::vector<Triangle> triangles;};
-inline SurfaceIndex insertPoint(ShellResult& shell,SurfacePoint p,double spacing,SurfaceIndex source,double tolerance,size_t limit) {
+inline void countReconstructionCheck(size_t& count,size_t limit) {
+    if(count==limit)throw std::length_error("QTAIM: outer envelope reconstruction budget");
+    ++count;
+}
+inline SurfaceIndex insertPoint(ShellResult& shell,SurfacePoint p,double spacing,SurfaceIndex source,
+                                const OuterEnvelopeOptions& options,size_t& checks) {
     // Shell-local and used only during reconstruction, never in the hot optimizer.
-    for(size_t i=0;i<shell.points.size();++i)if((shell.points[i]-p).r()<=tolerance)return independent_detail::index(i);
-    if(shell.points.size()>=limit)throw std::length_error("QTAIM: outer envelope point budget");
+    for(size_t i=0;i<shell.points.size();++i) {
+        countReconstructionCheck(checks,options.max_reconstruction_checks);
+        if((shell.points[i]-p).r()<=options.geometry.tolerance)return independent_detail::index(i);
+    }
+    if(shell.points.size()>=std::min(options.max_generated_points,options.geometry.max_shell_vertices))
+        throw std::length_error("QTAIM: outer envelope point budget");
     const auto id=independent_detail::index(shell.points.size());shell.points.push_back(p);shell.sources.push_back(source);shell.spacing.push_back(spacing);return id;
 }
-inline bool conform(ShellResult& shell,SurfacePoint nucleus,const OuterEnvelopeOptions& options) {
+inline bool conform(ShellResult& shell,SurfacePoint nucleus,const OuterEnvelopeOptions& options,size_t& checks) {
     const double tolerance=options.geometry.tolerance;std::vector<Triangle> triangles;
     std::vector<uint8_t> used(shell.points.size());for(auto t:shell.triangles)for(auto v:t)used[v]=1;
     for(auto t:shell.triangles){std::vector<SurfaceIndex> boundary;
         for(size_t k=0;k<3;++k){const auto a=t[k],b=t[(k+1)%3];const auto direction=shell.points[b]-shell.points[a];const double length2=dot(direction,direction);if(length2<=tolerance*tolerance)return false;
             std::vector<std::pair<double,SurfaceIndex>> points{{0,a}};
-            for(size_t v=0;v<shell.points.size();++v)if(used[v]&&v!=a&&v!=b){const double fraction=dot(shell.points[v]-shell.points[a],direction)/length2;
+            for(size_t v=0;v<shell.points.size();++v) {
+                countReconstructionCheck(checks,options.max_reconstruction_checks);
+                if(!used[v]||v==a||v==b)continue;
+                const double fraction=dot(shell.points[v]-shell.points[a],direction)/length2;
                 if(fraction>0&&fraction<1&&(shell.points[v]-shell.points[a]-direction*fraction).r()<=tolerance)points.push_back({fraction,independent_detail::index(v)});}
             std::sort(points.begin(),points.end());for(auto [fraction,v]:points)boundary.push_back(v);}
         if(boundary.size()==3)triangles.push_back(t);
@@ -112,11 +126,11 @@ inline bool closeHoles(ShellResult& shell,SurfacePoint nucleus,const OuterEnvelo
         if(!star_preparation_detail::fillHole(loop,{},shell.points,nucleus,options.geometry.angular_tolerance,shell.triangles))return false;++patches;}
     return true;
 }
-inline bool radialFallback(ShellResult& shell,SurfacePoint nucleus,const OuterEnvelopeOptions& options,size_t& aliases) {
+inline bool radialFallback(ShellResult& shell,SurfacePoint nucleus,const OuterEnvelopeOptions& options,size_t& aliases,size_t& checks) {
     std::vector<SurfaceIndex> used;for(auto t:shell.triangles)for(auto v:t)used.push_back(v);std::sort(used.begin(),used.end());used.erase(std::unique(used.begin(),used.end()),used.end());
     std::vector<SurfaceIndex> retained;const double angular=std::sqrt(options.geometry.angular_tolerance)*2;
     for(auto v:used){const auto d=shell.points[v]-nucleus;bool duplicate=false;
-        for(auto& other:retained){const auto e=shell.points[other]-nucleus;if((d/d.r()-e/e.r()).r()<=angular){if(d.r()>e.r()+options.geometry.tolerance)other=v;duplicate=true;++aliases;break;}}
+        for(auto& other:retained){countReconstructionCheck(checks,options.max_reconstruction_checks);const auto e=shell.points[other]-nucleus;if((d/d.r()-e/e.r()).r()<=angular){if(d.r()>e.r()+options.geometry.tolerance)other=v;duplicate=true;++aliases;break;}}
         if(!duplicate)retained.push_back(v);}
     std::vector<Triangle> triangles;
     if(!star_preparation_detail::radialTriangulation(retained,shell.points,nucleus,options.geometry.angular_tolerance*.1,triangles))return false;
@@ -152,7 +166,15 @@ inline OuterEnvelopeResult cleanOuterEnvelope(IndependentBasins& state,const Out
                 ++report.clipped_triangles;report.clipped_source_triangles.push_back(independent_detail::index(original.first_triangle+t));}
             const auto& source=top.triangles[original.first_triangle+t];const double spacing=(top.target_spacing[source.vertices[0]]+top.target_spacing[source.vertices[1]]+top.target_spacing[source.vertices[2]])/3;
             for(auto& polygon:fragments){if(++fragments_total>options.max_fragments){report.status=StarCleanupStatus::IncompleteSearch;return report;}
-                std::vector<SurfaceIndex> refs;for(auto point:polygon)refs.push_back(insertPoint(out,point+original.nucleus,spacing,invalid_surface_index,options.geometry.tolerance,std::min(options.max_generated_points,options.geometry.max_shell_vertices)));
+                std::vector<SurfaceIndex> refs;
+                for(auto point:polygon) {
+                    const auto corner=std::find_if(own.points.begin(),own.points.end(),
+                        [&](const auto& candidate){return candidate.a==point.a;});
+                    if(corner!=own.points.end())
+                        refs.push_back(source.vertices[corner-own.points.begin()]-original.first_vertex);
+                    else
+                        refs.push_back(insertPoint(out,point+original.nucleus,spacing,invalid_surface_index,options,report.reconstruction_checks));
+                }
                 for(size_t k=1;k+1<refs.size();++k){Triangle triangle{refs[0],refs[k],refs[k+1]};const auto a=out.points[triangle[0]]-original.nucleus,c=out.points[triangle[1]]-original.nucleus,d=out.points[triangle[2]]-original.nucleus;
                     if(dot(cross(c-a,d-a),a)<0)std::swap(triangle[1],triangle[2]);out.triangles.push_back(triangle);}}
         }
@@ -161,9 +183,9 @@ inline OuterEnvelopeResult cleanOuterEnvelope(IndependentBasins& state,const Out
         std::sort(keys.begin(),keys.end());out.triangles.clear();Triangle previous{};bool have=false;
         for(auto [key,t]:keys)if(!have||key!=previous){out.triangles.push_back(t);previous=key;have=true;}
         auto fragments=out.triangles;size_t patches=0;
-        if(conform(out,original.nucleus,options)&&closeHoles(out,original.nucleus,options,patches)&&
+        if(conform(out,original.nucleus,options,report.reconstruction_checks)&&closeHoles(out,original.nucleus,options,patches)&&
             star_preparation_detail::angular(out.triangles,out.points,original.nucleus,options.geometry.tolerance))report.local_patches+=patches;
-        else{out.triangles=std::move(fragments);if(!radialFallback(out,original.nucleus,options,report.radial_aliases)){report.status=StarCleanupStatus::InsufficientCoverage;return report;}++report.radial_shells;}
+        else{out.triangles=std::move(fragments);if(!radialFallback(out,original.nucleus,options,report.radial_aliases,report.reconstruction_checks)){report.status=StarCleanupStatus::InsufficientCoverage;return report;}++report.radial_shells;}
     }}catch(const std::length_error&){report.status=StarCleanupStatus::IncompleteSearch;return report;}
     auto rebuilt=std::make_shared<IndependentTopology>();rebuilt->source_generation=top.source_generation;rebuilt->frame=top.frame;rebuilt->generation=top.generation+1;
     std::vector<SurfacePoint> points;std::vector<uint8_t> retained_source(positions.size());
