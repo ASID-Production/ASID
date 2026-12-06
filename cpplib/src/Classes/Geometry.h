@@ -584,6 +584,9 @@ namespace cpplib::geometry {
 
         // Scaled symmetric Jacobi diagonalization. Orthogonal rotations preserve
         // eigenspaces even for repeated eigenvalues; no absolute degeneracy cutoff.
+        // Finite symmetric input: values[0] >= values[1] >= values[2] algebraically
+        // (not by magnitude); vectors[i] belongs to values[i]. Signs are arbitrary,
+        // and individual vectors in a repeated eigenspace are not unique.
         [[nodiscard]] constexpr EigenType EigenvaluesAndVectors() const noexcept {
             EigenType result{};
             double scale = 0;
@@ -1534,7 +1537,7 @@ namespace cpplib::geometry {
 		}
 
 // ---- Queries ---------------------------------------------------------
-		template <typename Fn>
+		template <bool FilterDistance = true, typename Fn>
 		void for_each_neighbor(LocalIdx self, Fn&& fn) const {
 			const auto& dim = geom_.dim;
 			const T csq = cfg_.cutoff * cfg_.cutoff;
@@ -1602,13 +1605,13 @@ namespace cpplib::geometry {
 							const T cy = cya[k];
 							const T cz = cza[k];
 
-							const T dx_ = qsx - cxa[k];
-							const T dy_ = qsy - cya[k];
-							const T dz_ = qsz - cza[k];
-							const T dsq = dx_ * dx_ + dy_ * dy_ + dz_ * dz_;
-
-							if (dsq <= csq)
-								fn(Neighbor{j, ShiftCode(static_cast<uint8_t>(code)), dsq});
+                            if constexpr (FilterDistance) {
+                                const T dx_ = qsx - cxa[k], dy_ = qsy - cya[k], dz_ = qsz - cza[k];
+                                const T dsq = dx_ * dx_ + dy_ * dy_ + dz_ * dz_;
+                                if (dsq <= csq) fn(Neighbor{j, ShiftCode(static_cast<uint8_t>(code)), dsq});
+                            } else {
+                                fn(Neighbor{j, ShiftCode(static_cast<uint8_t>(code)), T(0)});
+                            }
 						}
 					}
 				}
@@ -1629,6 +1632,18 @@ namespace cpplib::geometry {
 								  });
 			}
 		}
+
+        // Unfiltered unique candidates; the callback owns metric/classification work.
+        // For self images emit only one of s and -s. Existing filtered APIs retain
+        // their historical semantics.
+        template <typename Fn>
+        void for_each_candidate_pair(Fn&& fn) const {
+            for (LocalIdx i=0; i<size(); ++i)
+                for_each_neighbor<false>(i, [&](const Neighbor& nb) {
+                    if (nb.idx>i || (nb.idx==i && nb.shiftcode.get_code()>13))
+                        fn(BondWithShift{i,nb.idx,nb.shiftcode,T(0)});
+                });
+        }
 
 		void build_neighbor_list(std::vector<uint32_t>& offsets,
 								 std::vector<Neighbor>& neighbors) const {

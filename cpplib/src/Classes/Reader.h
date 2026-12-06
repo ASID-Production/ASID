@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <numbers>
 #include <system_error>
 
 #include "../Classes/Splines.h"
@@ -41,6 +42,14 @@ namespace cpplib {
 
     class DensityParser {
     public:
+        // ED.txt: radius in bohr, tabulated f = 4*pi*rho (no r^2 factor).
+        // Convert once before spline construction; runtime coordinates are in A.
+        // Bohr radius: NIST CODATA 2022, https://physics.nist.gov/cuu/pdf/all.pdf
+        static constexpr double BOHR_TO_ANGSTROM = 0.529177210544;
+        static constexpr double ED_VALUE_TO_DENSITY = 1.0 /
+            (4.0 * std::numbers::pi * BOHR_TO_ANGSTROM *
+             BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM);
+
         struct AtomData {
             std::vector<double> values;
             double r_min;
@@ -138,6 +147,11 @@ namespace cpplib {
                     !(atom.r_min > 0) || !(atom.r_max > atom.r_min))
                     throw std::invalid_argument("DensityParser: invalid radii");
 
+                atom.r_min *= BOHR_TO_ANGSTROM;
+                atom.r_max *= BOHR_TO_ANGSTROM;
+                if (!(atom.r_min > 0) || !(atom.r_max > atom.r_min))
+                    throw std::invalid_argument("DensityParser: radii not representable in angstroms");
+
                 // Read the values array (N_KNOTS elements)
                 const size_t total_values = atom.n_knots;
                 atom.values.resize(atom.n_knots + 1);
@@ -145,6 +159,9 @@ namespace cpplib {
                     ptr = parse_value(ptr, end, atom.values[i]);
                     if (!std::isfinite(atom.values[i]))
                         throw std::invalid_argument("DensityParser: nonfinite density");
+                    atom.values[i] *= ED_VALUE_TO_DENSITY;
+                    if (!std::isfinite(atom.values[i]))
+                        throw std::invalid_argument("DensityParser: converted density overflow");
                 }
                 atom.values.back() = 0;
                 if (rs_ret[atom.element].spline.radius() != 0)

@@ -41,6 +41,7 @@
 #include "../BaseHeaders/Currents.h"
 #include "../BaseHeaders/DebugMes.h"
 #include "../Classes/BaderOperator.h"
+#include "../Classes/QtaimPipeline.h"
 #include "../Classes/Cluster.h"
 #include "../Classes/Distances.h"
 #include "../Classes/FindMolecules.h"
@@ -1053,7 +1054,136 @@ namespace {
 		Py_RETURN_NONE;
 	}
 
+    using OwnedPy=std::unique_ptr<PyObject,decltype(&Py_DecRef)>;
+    static OwnedPy own(PyObject* value) {
+        if(!value)throw std::runtime_error("Cannot build QTAIM Python result");
+        return {value,Py_DecRef};
+    }
+
+    template<class Range,class Convert>
+    static OwnedPy qtaim_list(const Range& range,const Convert& convert) {
+        auto list=own(PyList_New(0));
+        for(const auto& item:range) {
+            auto value=convert(item);
+            if(PyList_Append(list.get(),value.get())<0)throw std::runtime_error("Cannot append QTAIM Python result");
+        }
+        return list;
+    }
+
+    static PyObject* calculate_bader_basins(PyObject* self,PyObject* args,PyObject* kwargs) noexcept {
+        using namespace qtaim;
+        try {
+            PyObject *cell_arg,*symm_arg,*atoms_arg,*final_arg=Py_None;
+            CrystalBasinOptions options;
+            Py_ssize_t threads=1,zero=static_cast<Py_ssize_t>(options.zero_steps),
+                shared=static_cast<Py_ssize_t>(options.shared_steps);
+            int mesh_requested=0;
+            static const char* names[]={"cell","symm","atoms","h0","h1","threads","first_stage_beta",
+                "first_stage_target_beta","zero_steps","shared_steps","field_tolerance","final_field_tolerance","return_mesh",nullptr};
+            if(!PyArg_ParseTupleAndKeywords(args,kwargs,"OOO|$ddnddnndOp:CalculateBaderBasins",
+                const_cast<char**>(names),&cell_arg,&symm_arg,&atoms_arg,&options.h0,&options.h1,&threads,
+                &options.first_stage_beta,&options.first_stage_target_beta,&zero,&shared,&options.field.working,
+                &final_arg,&mesh_requested))return nullptr;
+            const auto positive=[](double x){return std::isfinite(x)&&x>0.;};
+            if(!positive(options.h0)||!positive(options.h1)||options.h1>options.h0)
+                invalid_python_input(PyExc_ValueError,"Expected 0 < h1 <= h0");
+            if(!positive(options.first_stage_beta)||!positive(options.first_stage_target_beta))
+                invalid_python_input(PyExc_ValueError,"first_stage_beta and first_stage_target_beta must be finite and positive");
+            if(threads<1||zero<1||zero>200||shared<2)
+                invalid_python_input(PyExc_ValueError,"Expected threads >= 1, 1 <= zero_steps <= 200 and shared_steps >= 2");
+            options.zero_steps=static_cast<size_t>(zero);
+            options.shared_steps=static_cast<size_t>(shared);
+            options.field.final=final_arg==Py_None?options.field.working:finite_python_number(final_arg);
+            if(!positive(options.field.working)||options.field.working>=1.||
+               !positive(options.field.final)||options.field.final>options.field.working)
+                invalid_python_input(PyExc_ValueError,"Expected 0 < final_field_tolerance <= field_tolerance < 1");
+            options.field.specified=true;
+            Prepare_IC input(cell_arg,symm_arg,atoms_arg);
+            if(input.points.empty()||input.symm.empty())invalid_python_input(PyExc_ValueError,"atoms and symm must be nonempty");
+            std::vector<geometry::Symm<double>> operations;
+            bool symmetric=false;
+            for(const auto* expression:input.symm) {
+                const auto& op=operations.emplace_back(expression);
+                for(size_t r=0;r<3;++r)for(size_t c=0;c<3;++c)
+                    symmetric|=op.mat.El(r,c)!=double(r==c);
+            }
+            const auto expanded=cluster_detail::UnitCellBuilder(operations).build(input.points,input.types);
+            const auto& atoms=expanded.atoms;
+            const auto& profiles=useElectronDensity(self).splines();
+            std::vector<CrystalBasinSite> sites;
+            for(size_t i=0;i<atoms.size();++i) {
+                const auto z=static_cast<uint32_t>(atoms.types[i]);
+                if(z>=profiles.size()||profiles[z].spline.radius()==0)
+                    invalid_python_input(PyExc_ValueError,"No electron density data for atom type");
+                sites.push_back({i,z,atoms.points[i]});
+            }
+            const geometry::Cell<double> cell(input.cell);
+            const auto result=[&] {
+                struct ReleaseGil {
+                    PyThreadState* state=PyEval_SaveThread();
+                    ~ReleaseGil(){PyEval_RestoreThread(state);}
+                } release;
+                voronoi::WorkerPool pool(static_cast<size_t>(threads));
+                return symmetric?calculateSymmetricCrystalBasins(cell,sites,profiles,operations,options,&pool):
+                    calculateCrystalBasins(cell,sites,profiles,options,&pool);
+            }();
+            const auto number=[](double x){return own(std::isfinite(x)?PyFloat_FromDouble(x):Py_BuildValue("O",Py_None));};
+            static const char* statuses[]={"Success","MissingBoundary","RayBudgetExceeded","EvaluationLimit","InvalidField","RadialNotConverged"};
+            const auto basins=qtaim_list(result.integrals,[&](const auto& row) {
+                const auto i=row.atom;
+                const auto f=repartition_detail::wrap(sites[i].fractional).first;
+                return own(Py_BuildValue("{s:K,s:K,s:K,s:I,s:(ddd),s:O,s:O,s:O,s:s}",
+                    "atom_id",static_cast<unsigned long long>(i),
+                    "source_index",static_cast<unsigned long long>(atoms.indexes[i]),
+                    "symmetry_index",static_cast<unsigned long long>(atoms.symm_indexes[i]),
+                    "atomic_number",sites[i].element,"fractional",f[0],f[1],f[2],
+                    "mesh_volume",number(row.mesh_volume).get(),"quadrature_volume",number(row.integral.volume).get(),
+                    "electron_population",number(row.integral.population).get(),
+                    "integration_status",statuses[static_cast<size_t>(row.integral.status)]));
+            });
+            auto mesh=own(Py_BuildValue("O",Py_None));
+            if(mesh_requested) {
+                const auto& surface=result.shared.repaired.mesh;
+                auto positions=qtaim_list(surface.positions,[](auto p){return own(Py_BuildValue("(ddd)",p[0],p[1],p[2]));});
+                auto memberships=qtaim_list(surface.memberships,[](const auto& owners){
+                    return qtaim_list(owners,[](const auto& owner){
+                        const auto s=owner.shift;
+                        return own(Py_BuildValue("(K(iii))",static_cast<unsigned long long>(owner.atom),s[0],s[1],s[2]));
+                    });
+                });
+                auto triangles=qtaim_list(surface.triangles,[](const auto& t){
+                    const auto ref=[](auto v){return own(Py_BuildValue("(I(iii))",v.vertex,v.shift[0],v.shift[1],v.shift[2]));};
+                    const auto s=t.interface.shift;
+                    return own(Py_BuildValue("((KK(iii))(OOO))",static_cast<unsigned long long>(t.interface.a),
+                        static_cast<unsigned long long>(t.interface.b),s[0],s[1],s[2],
+                        ref(t.vertices[0]).get(),ref(t.vertices[1]).get(),ref(t.vertices[2]).get()));
+                });
+                mesh=own(Py_BuildValue("{s:O,s:O,s:O}","positions",positions.get(),"memberships",memberships.get(),"triangles",triangles.get()));
+            }
+            const auto& rejection=result.repartition.symmetry_rejection;
+            auto run=own(Py_BuildValue("{s:O,s:O,s:z,s:K,s:K,s:O,s:d}",
+                "independent_representatives",result.independent_representatives?Py_True:Py_False,
+                "shared_representatives",result.shared_representatives?Py_True:Py_False,
+                "symmetry_rejection",rejection.empty()?nullptr:rejection.c_str(),
+                "independent_steps",static_cast<unsigned long long>(result.independent_steps),
+                "shared_steps",static_cast<unsigned long long>(result.shared.steps.size()),
+                "converged",result.shared.converged?Py_True:Py_False,"seed_inset",result.seed_inset));
+            return Py_BuildValue("{s:O,s:O,s:O}","basins",basins.get(),"mesh",mesh.get(),"run",run.get());
+        } catch(const std::bad_alloc&) {
+            if(!PyErr_Occurred())PyErr_NoMemory();
+        } catch(const std::invalid_argument& error) {
+            if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,error.what());
+        } catch(const std::exception& error) {
+            if(!PyErr_Occurred())PyErr_SetString(PyExc_RuntimeError,error.what());
+        } catch(...) {
+            if(!PyErr_Occurred())PyErr_SetString(PyExc_RuntimeError,"Unknown C++ exception in CalculateBaderBasins");
+        }
+        return nullptr;
+    }
+
 	static struct PyMethodDef methods[] = {
+        {"CalculateBaderBasins",reinterpret_cast<PyCFunction>(reinterpret_cast<void(*)(void)>(calculate_bader_basins)),
+          METH_VARARGS|METH_KEYWORDS,"Calculate Bader basin integrals and optionally the periodic mesh."},
 		{ "GenBonds", python_entry<cpplib_GenBonds>, METH_O, "Generate bond list"},
 		{ "GenBondsEx", python_entry<cpplib_GenBondsEx>, METH_O, "Generate bond list with length"},
 		{ "SearchMain", python_entry<cpplib_SearchMain>, METH_VARARGS, "Compare graph with data"},

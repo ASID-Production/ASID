@@ -441,6 +441,9 @@ namespace cpplib {
 			}
 			return pos_;
 		}
+        // Read-only sum over a prepared spatial neighborhood, in native units.
+        // The caller must supply complete image/support coverage. This function
+        // neither wraps the query by PBC nor creates missing periodic images.
 		static TripleDouble CalculateEDinPoint(PointType point, const PointsSoA<value_type>& psoa,
 											   const std::vector<RadialSpline>& splines) {
 			TripleDouble result;

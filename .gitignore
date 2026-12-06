@@ -5,7 +5,7 @@
 /cpplib/Tests/.vs
 /module/test.py
 *.datt
-__pycache__/
+/cpplib/docs
 
 # api_database ignores
 /api_database/__pycache__
@@ -24,3 +24,4 @@ migrations/
 
 # general
 /venv
+__pycache__/

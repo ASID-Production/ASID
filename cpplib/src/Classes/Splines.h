@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,9 @@
 
 namespace cpplib {
 
+    // Value and Cartesian derivatives in the supplied coordinate/density units.
+    // No physical-unit conversion is performed; see docs/QTAIM_CONTRACT.md.
+    // DensityParser converts ED.txt to A and electrons/A^3 before construction.
 	struct TripleDouble {
 		using value_type = double;
 		using grad_type = geometry::Point<value_type>;
@@ -230,6 +234,14 @@ namespace cpplib {
 			ddphi = std::fma(6.0 * dr, a, 2.0 * b);
 		}
 
+        value_type value(value_type r) const {
+            if(m_==0||r>radius())return 0.;
+            if(r<knots_[0])return d_[0];
+            const auto idx=find_active_spline(r);
+            const auto dr=r-knots_[idx];
+            return std::fma(std::fma(std::fma(dr,a_[idx],b_[idx]),dr,c_[idx]),dr,d_[idx]);
+        }
+
 		/// @brief Find the point r where the spline value matches target_val
 		/// @param start Initial guess (guaranteed to be closer to 0 than the true root, meaning f(start) > target_val)
 		/// @param target_val The function value to search for
@@ -260,6 +272,10 @@ namespace cpplib {
 		constexpr value_type r0() const {
 			return knots_[0];
 		}
+        // Active breakpoints, including both endpoints; no coefficient copies.
+        std::span<const value_type> knots() const noexcept {
+            return {knots_.data(), m_ + 1};
+        }
 
 	private:
         size_t find_active_spline(value_type r) const {
@@ -294,7 +310,10 @@ namespace cpplib {
 		/// @param x_minus_c is the relative vector from the center (r = x - c)
 		/// @return TripleDouble value at point x_minus_c
 		TripleDouble evaluate(const PointType& x_minus_c) const {
-			const value_type r = std::hypot(x_minus_c[0], x_minus_c[1], x_minus_c[2]);
+			return evaluateWithRadius(x_minus_c,std::hypot(x_minus_c[0],x_minus_c[1],x_minus_c[2]));
+		}
+		// Use a radius already computed from this displacement.
+		TripleDouble evaluateWithRadius(const PointType& x_minus_c,value_type r) const {
 			if (r > spline.radius()) {
 				return TripleDouble{}; // Return zero-initialized struct
 			}

@@ -57,6 +57,7 @@ endif()
 # ============================================================================
 set(CMAKE_SHOW_INCLUDES OFF)
 add_library(optimizations INTERFACE)
+find_package(Threads REQUIRED)
 option(CPPLIB_NATIVE_CPU "Optimize Release builds for the local CPU" OFF)
 option(CPPLIB_ENABLE_IPO "Enable interprocedural optimization when supported" OFF)
 if(MSVC)
@@ -139,10 +140,12 @@ set_target_properties(cpplib PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
-target_link_libraries(cpplib PRIVATE optimizations ${CMAKE_DL_LIBS})
+target_link_libraries(cpplib PRIVATE optimizations Threads::Threads ${CMAKE_DL_LIBS})
 
 if(MSVC)
-    target_compile_options(cpplib PRIVATE $<$<CONFIG:Release>:/MD>)
+    # Statically link the runtime into the extension. Keep the release CRT
+    # even in Debug because the extension uses the release Python stable ABI.
+    set_property(TARGET cpplib PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
 endif()
 
 # ============================================================================

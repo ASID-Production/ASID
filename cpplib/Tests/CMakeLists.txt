@@ -1,4 +1,4 @@
-﻿# Copyright 2023 Alexander A. Korlyukov, Alexander D. Volodin, Petr A. Buikin, Alexander R. Romanenko
+# Copyright 2023 Alexander A. Korlyukov, Alexander D. Volodin, Petr A. Buikin, Alexander R. Romanenko
 # This file is part of ASID - Atomistic Simulation Instruments and Database
 # For more information see <https://github.com/ASID-Production/ASID>
 #
@@ -88,6 +88,7 @@ target_link_libraries(${PROJECT_NAME}
     PRIVATE
         GTest::gtest_main
         optimizations
+        Threads::Threads
         ${CMAKE_DL_LIBS}
 )
 
