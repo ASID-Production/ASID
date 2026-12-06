@@ -30,1351 +30,2003 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <memory>
-#include <tuple>
-#include <unordered_set>
+#include <numeric>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "../BaseHeaders/BaseTypes.h"
-#include "../Classes/Bond.h"
 #include "../Classes/Geometry.h"
+#include "WorkerPool.h"
 
-/// @brief Voronoi diagram construction and analysis namespace
-///
-/// This namespace contains classes and utilities for constructing and manipulating
-/// Voronoi diagrams in 3D space. The Voronoi diagram partitions space based on
-/// proximity to a set of input points (typically atom positions).
+// ============================================================================
+//  LEVEL 0: Pure Data (POD Structures)
+// ============================================================================
 namespace cpplib::voronoi {
-	// Forward declarations
-	class Vertex;
-	class Edge;
-	class Face;
-	class Cell;
-
-	/// @brief Container type for non-owning pointers in Voronoi structures
-	/// @tparam T Pointer type to store
-	template<class T>
-	using Container = ::std::unordered_set<T>;
-
-	/// @brief State of a Voronoi geometric object during construction
-	///
-	/// Objects transition through states during plane clipping operations:
-	/// - DELETE: Object is outside the valid region
-	/// - VALID: Object is fully valid and unchanged
-	/// - INVALID: Object is in an inconsistent state (error condition)
-	/// - MODIFICATION: Object is being modified by a clipping operation
-	enum class State : char {
-		DELETE = 0,       ///< Object should be deleted
-		VALID = 1,        ///< Object is valid
-		INVALID = 2,      ///< Object is in invalid state
-		MODIFICATION = 3  ///< Object is being modified
-	};
-
-	/// @brief Base class for Voronoi geometric objects with state and ID management
-	///
-	/// Provides common functionality for tracking the state and unique identifier
-	/// of Voronoi vertices, edges, and faces during diagram construction.
-	class Object {
-		State state;     ///< Current state of the object
-		uint32_t id;     ///< Unique identifier
-	public:
-		/// @brief Get the unique identifier
-		/// @return Object's ID
-		inline uint32_t get_id() const noexcept {
-			return id;
-		}
-
-		/// @brief Set the unique identifier
-		/// @param i New ID value
-		inline void set_id(uint32_t i) noexcept {
-			id = i;
-		}
-
-		/// @brief Get the current state
-		/// @return Current State
-		inline State get_state() const noexcept {
-			return state;
-		}
-
-		/// @brief Set the current state
-		/// @param s New State value
-		inline void set_state(State s) noexcept {
-			state = s;
-		}
-
-		/// @brief Construct an Object with ID and optional state
-		/// @param ID Unique identifier
-		/// @param s Initial state (default: INVALID)
-		constexpr explicit Object(uint32_t ID, State s = State::INVALID) noexcept
-			: state(s), id(ID) {}
-	};
-
-	/// @brief Epsilon for comparing vertex positions
-	///
-	/// Vertices within this distance are considered equal to handle
-	/// floating-point precision issues.
-	constexpr basic_types::FloatingPointType EPSILON = (2<<16) * std::numeric_limits<basic_types::FloatingPointType>::epsilon();
-
-	/// @brief Represents a vertex in a Voronoi diagram
-	///
-	/// A Vertex stores a 3D point position, distance metric, and maintains
-	/// non-owning pointers to connected edges and faces. Vertices are compared
-	/// using a spatial epsilon for numerical stability.
-	struct Vertex : public Object {
-		/// @brief 3D point type for vertex position
-		using PointType = geometry::Point<basic_types::FloatingPointType>;
-
-
-		/// @brief 3D position of this vertex
-		PointType point;
-
-		/// @brief Distance metric for this vertex (typically squared distance to cell center)
-		basic_types::FloatingPointType distance = basic_types::FloatingPointType(0.0);
-
-		/// @brief Edges connected to this vertex (non-owning pointers)
-		Container<Edge*> edges;
-
-		/// @brief Faces connected to this vertex (non-owning pointers)
-		Container<Face*> faces;
-
-		/// @brief Default constructor with ID 0
-		Vertex() noexcept : Object(0, State::VALID) {}
-
-		/// @brief Construct vertex with given ID
-		/// @param ID Unique identifier for this vertex
-		explicit Vertex(uint32_t ID) noexcept : Object(ID, State::VALID) {}
-
-		/// @brief Construct vertex with ID and position
-		/// @param ID Unique identifier
-		/// @param p Position point
-		Vertex(uint32_t ID, const PointType& p) noexcept : Object(ID, State::VALID), point(p) {}
-
-		/// @brief Construct vertex with ID and position (move)
-		/// @param ID Unique identifier
-		/// @param p Position point (moved)
-		Vertex(uint32_t ID, PointType&& p) noexcept : Object(ID, State::VALID), point(std::move(p)) {}
-
-		/// @brief Compare vertices for equality using spatial epsilon
-		/// @param a First vertex
-		/// @param b Second vertex
-		/// @return True if vertices are spatially equivalent
-		///
-		/// Uses EPSILON to handle floating-point precision.
-		inline friend bool operator==(const Vertex& a, const Vertex& b) {
-			return std::abs(a.point[0] - b.point[0]) < EPSILON &&
-				std::abs(a.point[1] - b.point[1]) < EPSILON &&
-				std::abs(a.point[2] - b.point[2]) < EPSILON;
-		}
-	};
-
-	/// @brief Represents an edge in a Voronoi diagram
-	///
-	/// An Edge connects two vertices and is shared by (at most) two faces.
-	/// Edges maintain non-owning pointers to their vertices and adjacent faces.
-	struct Edge : public Object {
-		/// @brief Vertices at the endpoints of this edge (max 2, non-owning)
-		Container<Vertex*> vertices;
-
-		/// @brief Faces adjacent to this edge (max 2, non-owning)
-		Container<Face*> faces;
-
-		/// @brief 3D point type
-		using PointType = geometry::Point<basic_types::FloatingPointType>;
-		/// @brief Plane type for intersection calculations
-		using PlaneType = geometry::Plane<basic_types::FloatingPointType>;
-
-		/// @brief Construct an edge connecting two vertices
-		/// @param ID Unique identifier
-		/// @param v1 First vertex (must not be null)
-		/// @param v2 Second vertex (must not be null)
-		///
-		/// Automatically registers this edge with both vertices.
-		Edge(uint32_t ID, Vertex* v1, Vertex* v2) : Object(ID), vertices({v1, v2}) {
-			assert(v1 != nullptr);
-			assert(v2 != nullptr);
-			v1->edges.emplace(this);
-			v2->edges.emplace(this);
-		}
-
-		/// @brief Calculate and update the state of this edge
-		/// @return Updated State
-		///
-		/// An edge is VALID if it has 2 vertices and 2 faces, with both vertices valid.
-		/// An edge is MODIFICATION if it's properly formed but one vertex is being modified.
-		/// An edge is DELETE if both vertices are deleted.
-		/// Otherwise, it's INVALID.
-		inline State calculateState() noexcept {
-			using enum State;
-			if (vertices.size() == 2 && faces.size() == 2) {
-				uint32_t counter = 0;
-				for (const auto v : vertices)
-				{
-					auto curstate = v->get_state();
-					if (curstate == VALID || curstate == MODIFICATION)
-						counter++;
-				}
-				switch (counter) {
-					case 2:
-						set_state(VALID);
-						break;
-					case 1:
-						set_state(MODIFICATION);
-						break;
-					case 0:
-						set_state(DELETE);
-						break;
-					default:
-						// Impossible
-						break;
-				}
-			} else {
-				set_state(INVALID);
-			}
-			return get_state();
-		}
-
-		/// @brief Calculate intersection point of this edge with a plane
-		/// @param plane Clipping plane
-		/// @return Intersection point
-		///
-		/// Requires that this edge is in MODIFICATION state (one vertex on each side of plane).
-		/// The edge must not be parallel to the plane.
-		PointType intersectSegmentPlane(PlaneType plane) {
-			assert(calculateState() == State::MODIFICATION);
-			auto it = vertices.begin();
-			auto v1 = *it;
-			it++;
-			auto v2 = *it;
-
-			PointType direction = v2->point - v1->point;
-			auto unnormalized_normal = PointType(plane.a[0], plane.a[1], plane.a[2]);
-			auto denom = PointType::Scalar(unnormalized_normal, direction);
-
-			// Check that Edge is not parallel to plane
-			assert(std::abs(denom) >= 1e-6);
-
-			auto t = -(plane.a[0] * v1->point[0] +
-					   plane.a[1] * v1->point[1] +
-					   plane.a[2] * v1->point[2] +
-					   plane.a[3]) / denom;
-
-			assert(t > 0.0 && t < 1.0);
-
-			return v1->point + direction * t;
-		}
-
-		/// @brief Get the other vertex of this edge
-		/// @param v One vertex of the edge
-		/// @return The other vertex
-		///
-		/// Requires that v is one of the two vertices of this edge.
-		Vertex* get_second_vertex(const Vertex* v) const {
-			for (auto& i : vertices) {
-				if (i != v)
-					return i;
-			}
-			assert(false); // Code should not reach here
-			return nullptr;
-		}
-	};
-
-	/// @brief Represents a face in a Voronoi diagram
-	///
-	/// A Face is a polygon formed by vertices and edges, separating two Voronoi cells.
-	/// Each face has an owner cell and an "other" cell (possibly shifted by periodic boundaries).
-	struct Face : public Object {
-		/// @brief ID of the cell that owns this face
-		uint32_t owner_id;
-
-		/// @brief ID of the neighboring cell on the other side of this face
-		uint32_t other_id;
-
-		/// @brief Shift code for periodic boundary conditions
-		///
-		/// Indicates which periodic image the "other" cell is in.
-		geometry::ShiftCode other_shiftcode;
-
-		/// @brief Vertices forming this face (non-owning pointers)
-		Container<Vertex*> vertices;
-
-		/// @brief Edges forming this face (non-owning pointers)
-		Container<Edge*> edges;
-
-		/// @brief Construct a face with given ID
-		/// @param ID Unique identifier
-		explicit Face(uint32_t ID) : Object(ID) {}
-
-		/// @brief Calculate and update the state of this face
-		/// @return Updated State
-		///
-		/// A face is VALID if it has equal numbers of vertices and edges, and all edges are valid.
-		/// A face is MODIFICATION if any edge is being modified.
-		/// A face is DELETE if all edges are deleted.
-		/// A face with exactly one valid edge is INVALID (error condition).
-		inline State calculateState() {
-			using enum State;
-
-			if (vertices.size() == edges.size()) {
-				uint32_t counter = 0;
-				set_state(VALID);
-				for (const auto e : edges)
-				{
-					auto estate = e->get_state();
-					if (estate == VALID) {
-						counter++;
-					} else if (estate == MODIFICATION) {
-						counter++;
-						set_state(MODIFICATION);
-					}
-				}
-				if (counter == 0) {
-					set_state(DELETE);
-				} else if (counter == 1) { // ERROR STATE!!!
-					set_state(INVALID);
-				}
-			} else {
-				set_state(INVALID);
-			}
-			return get_state();
-		}
-	};
-
-	/// @brief Represents a complete Voronoi cell in 3D space
-	///
-	/// A Cell contains vertices, edges, and faces that define a Voronoi polyhedron.
-	/// Supports progressive clipping by planes to construct the final cell geometry.
-	/// Cells are initialized as cubes centered at an atomic position and then
-	/// iteratively clipped by planes perpendicular to neighboring atoms.
-	struct Cell {
-	public:
-		/// @brief Floating-point type for coordinates
-		using FloatingPointType = basic_types::FloatingPointType;
-		/// @brief 3D point type
-		using PointType = geometry::Point<FloatingPointType>;
-		/// @brief Integer shift type for periodic boundaries
-		using ShiftType = geometry::Point<int8_t>;
-		/// @brief Bond with periodic boundary shift
-		using BondWithShift = BondWithPoint<ShiftType>;
-		/// @brief Plane type for clipping operations
-		using PlaneType = geometry::Plane<FloatingPointType>;
-
-		/// @brief Epsilon for geometric comparisons
-		///
-		/// Used to determine if a vertex lies exactly on a clipping plane.
-		static constexpr FloatingPointType limit = 2 * ::std::numeric_limits<FloatingPointType>::epsilon();
-
-		/// @brief Owned vertices in this cell (smart pointers)
-		std::vector<std::unique_ptr<Vertex>> vertices;
-
-		/// @brief Owned edges in this cell (smart pointers)
-		std::vector<std::unique_ptr<Edge>> edges;
-
-		/// @brief Owned faces in this cell (smart pointers)
-		std::vector<std::unique_ptr<Face>> faces;
-
-		/// @brief Center point of this cell (typically an atom position)
-		PointType center;
-
-		/// @brief Cell identifier (typically atom index)
-		int id = -1;
-
-		/// @brief Base cube vertices (8 corners, relative to center)
-		///
-		/// Initial geometry for a Voronoi cell before clipping.
-		static constexpr std::array<PointType, 8> base_vertices = {{
-			PointType{-0.5, -0.5, -0.5}, // 0
-			PointType{ 0.5, -0.5, -0.5}, // 1
-			PointType{ 0.5,  0.5, -0.5}, // 2
-			PointType{-0.5,  0.5, -0.5}, // 3
-			PointType{-0.5, -0.5,  0.5}, // 4
-			PointType{ 0.5, -0.5,  0.5}, // 5
-			PointType{ 0.5,  0.5,  0.5}, // 6
-			PointType{-0.5,  0.5,  0.5}  // 7
-		}};
-
-		/// @brief Vertex indices for each face of the cube (counter-clockwise from outside)
-		static constexpr std::array<std::array<int, 4>, 6> face_indices = {{
-			{4, 7, 6, 5}, // front face  (+Z)
-			{0, 1, 2, 3}, // back face   (-Z)
-			{0, 3, 7, 4}, // left face   (-X)
-			{1, 5, 6, 2}, // right face  (+X)
-			{0, 4, 5, 1}, // bottom face (-Y)
-			{3, 2, 6, 7}  // top face    (+Y)
-		}};
-
-		/// @brief Shift codes for each face of the base cube
-		///
-		/// Indicates which periodic image each cube face points toward.
-		static constexpr std::array<int8_t, 6> face_shiftcodes = {{
-			22, // front face
-			 4, // back face
-			12, // left face
-			14, // right face
-			10, // bottom face
-			16  // top face
-		}};
-
-		/// @brief Vertex indices for each edge of the cube
-		static constexpr std::array<std::array<int, 2>, 12> edge_indices = {{
-			{4, 7}, // edge 0: front-left
-			{7, 6}, // edge 1: front-top
-			{6, 5}, // edge 2: front-right
-			{5, 4}, // edge 3: front-bottom
-			{0, 1}, // edge 4: back-bottom
-			{1, 2}, // edge 5: back-right
-			{2, 3}, // edge 6: back-top
-			{3, 0}, // edge 7: back-left
-			{0, 4}, // edge 8: left-bottom
-			{3, 7}, // edge 9: left-top
-			{1, 5}, // edge 10: right-bottom
-			{2, 6}  // edge 11: right-top
-		}};
-
-		/// @brief Edge indices for each face of the cube
-		static constexpr std::array<std::array<int, 4>, 6> face_edge_indices = {{
-			{ 0,  1,  2,  3},  // front face
-			{ 4,  5,  6,  7},  // back face
-			{ 7,  9,  0,  8},  // left face
-			{10,  2, 11,  5},  // right face
-			{ 8,  3, 10,  4},  // bottom face
-			{ 9,  1, 11,  6}   // top face
-		}};
-
-	public:
-		/// @brief Default constructor
-		Cell() = default;
-
-		/// @brief Construct a Voronoi cell as a cube centered at given point
-		/// @param c Center point (typically atom position)
-		/// @param i Cell identifier (typically atom index)
-		///
-		/// Initializes the cell as a cube with 8 vertices, 12 edges, and 6 faces.
-		Cell(const PointType& c, int i) : center(c), id(i) {
-			vertices.reserve(128);
-			edges.reserve(128);
-			faces.reserve(64);
-
-			// Create base vertices
-			for (uint32_t vert_id = 0; vert_id < 8; vert_id++) {
-				vertices.emplace_back(std::make_unique<Vertex>(vert_id, base_vertices[vert_id] + center));
-			}
-
-			// Create edges connecting vertices
-			for (uint32_t edge_id = 0; edge_id < 12; edge_id++) {
-				auto vertex1_ptr = vertices[edge_indices[edge_id][0]].get();
-				auto vertex2_ptr = vertices[edge_indices[edge_id][1]].get();
-				auto owner_ptr = std::make_unique<Edge>(edge_id, vertex1_ptr, vertex2_ptr);
-				auto edge_ptr = owner_ptr.get();
-				edges.emplace_back(std::move(owner_ptr));
-				edge_ptr->set_state(State::VALID);
-			}
-
-			// Create faces
-			for (uint32_t face_id = 0; face_id < 6; face_id++) {
-				auto face = std::make_unique<Face>(face_id);
-				face->owner_id = id;
-				face->other_id = id;
-				face->other_shiftcode = face_shiftcodes[face_id];
-
-				// Fill vertices for this face
-				for (int j = 0; j < 4; j++) {
-					auto vertex_ptr = vertices[face_indices[face_id][j]].get();
-					face->vertices.emplace(vertex_ptr);
-					vertex_ptr->faces.emplace(face.get());
-				}
-
-				// Fill edges for this face
-				for (int j = 0; j < 4; j++) {
-					auto edge_ptr = edges[face_edge_indices[face_id][j]].get();
-					face->edges.emplace(edge_ptr);
-					edge_ptr->faces.emplace(face.get());
-				}
-
-				face->set_state(State::VALID);
-				faces.push_back(std::move(face));
-			}
-		}
-
-		/// @brief Add a new vertex to the cell (with deduplication)
-		/// @param p Vertex position
-		/// @return Pointer to the vertex (new or existing)
-		///
-		/// If a vertex at this position already exists (within epsilon), returns
-		/// the existing vertex. Otherwise, creates a new vertex.
-		Vertex* add_vertex(const PointType& p) {
-			auto temp = std::make_unique<Vertex>(static_cast<uint32_t>(vertices.size()), p);
-			for (auto& v : vertices) {
-				if (*v == *temp)
-					return v.get();
-			}
-			auto simple_ptr = temp.get();
-			vertices.emplace_back(std::move(temp));
-			return simple_ptr;
-		}
-
-		/// @brief Clip cell by a plane and add the resulting face
-		/// @param clipping_plane Plane to clip by
-		/// @param id_of_another_cell ID of the neighboring cell
-		/// @param another_shiftcode Shift code for periodic boundaries
-		///
-		/// Progressively clips the Voronoi cell by a plane perpendicular to a neighboring atom.
-		/// This algorithm:
-		/// 1. Classifies vertices as deleted, modified, or valid based on their side of the plane
-		/// 2. Updates edge and face states accordingly
-		/// 3. Creates new vertices at edge-plane intersections
-		/// 4. Adds new edges and a new face where the plane cuts the cell
-		void clipByPlaneAndAddNewFace(const PlaneType& clipping_plane, uint32_t id_of_another_cell, geometry::ShiftCode another_shiftcode) {
-			using enum State;
-
-			// Check if the side is correct (center must be on positive side)
-			assert(clipping_plane.side(center) > 0);
-
-			// Check cutting
-			bool modified = false;
-			// 1. Separate vertices to sides of plane
-			for (auto& v : vertices)
-			{
-				if (v->get_state() == DELETE) {
-					continue;
-				}
-				// calculate side:
-				auto side = clipping_plane.side(v->point);
-				if (side < -limit) {
-					// Point cutted off
-					v->set_state(DELETE);
-					modified = true;
-				} else if (side < limit) {
-					// Point on the Face
-					v->set_state(MODIFICATION);
-				}
-			}
-
-			// Early exit if no vertices were cut
-			if (modified == false) {
-				for (auto& v : vertices)
-				{
-					if (v->get_state() == MODIFICATION) {
-						v->set_state(VALID);
-					}
-				}
-				return;
-			}
-
-			// 2. Calculate States of edges and faces
-			for (auto& e : edges)
-			{
-				if (e->get_state() == DELETE) {
-					continue;
-				}
-				e->calculateState();
-			}
-			for (auto& f : faces)
-			{
-				if (f->get_state() == DELETE) {
-					continue;
-				}
-				f->calculateState();
-				assert(f->get_state() != INVALID);
-			}
-
-			// 3. Cut edges
-			// Check all Edges which need MODIFICATION
-			for (auto& e : edges)
-			{
-				if (e->get_state() != MODIFICATION) {
-					continue;
-				}
-				auto intersection = e->intersectSegmentPlane(clipping_plane);
-				auto new_vertex_ptr = add_vertex(intersection);
-
-				// Erase deleted vertex from set
-				std::erase_if(e->vertices,
-							  [](auto* ptr) {
-								  if (ptr->get_state() == DELETE) {
-									  return true;
-								  }
-								  return false;
-							  });
-				// Add new vertex to set
-				e->vertices.insert(new_vertex_ptr);
-
-				new_vertex_ptr->edges.insert(e.get());
-				new_vertex_ptr->faces.insert(e->faces.begin(), e->faces.end());
-				for (auto& f : e->faces) {
-					f->vertices.emplace(new_vertex_ptr);
-				}
-				new_vertex_ptr->set_state(MODIFICATION); // Mark as on the NEW FACE
-
-				// Now, new vertex complete, so edge is VALID too:
-				e->set_state(VALID);
-			}
-
-			// 4. Cut Faces which need modification
-			for (auto& f : faces) {
-				if (f->get_state() != MODIFICATION) continue;
-
-				// 4.1. Find and delete all unnecessary edges and vertices
-				std::erase_if(f->edges, [](const auto* ptr) {
-					return ptr->get_state() == DELETE;
-					});
-				std::erase_if(f->vertices, [](const auto* ptr) {
-					return ptr->get_state() == DELETE;
-					});
-
-				// 4.2 Modify the face: add Edge
-				auto iter_vertex = f->vertices.cbegin();
-				Vertex* v1 = nullptr;
-				Vertex* v2 = nullptr;
-
-				// Find new vertices (those on the clipping plane)
-				while (iter_vertex != f->vertices.cend()) {
-					v1 = *iter_vertex;
-					if (v1->get_state() == MODIFICATION) {
-						iter_vertex++;
-						break;
-					}
-					iter_vertex++;
-				}
-				while (iter_vertex != f->vertices.cend()) {
-					v2 = *iter_vertex;
-					if (v2->get_state() == MODIFICATION) {
-						break;
-					}
-					iter_vertex++;
-				}
-				if(iter_vertex == f->vertices.cend())
-					assert(iter_vertex != f->vertices.cend());
-
-				// Create edge connecting the two new vertices
-				const auto& new_edge = edges.emplace_back(std::make_unique<Edge>(edges.size(), v1, v2));
-				new_edge->faces.emplace(f.get());
-				f->edges.emplace(new_edge.get());
-				new_edge->set_state(MODIFICATION);
-				f->set_state(VALID);
-			}
-
-			// 5. Create new Face (the clipping plane becomes a face)
-			const auto& new_face = faces.emplace_back(std::make_unique<Face>(faces.size()));
-			auto raw_face_ptr = new_face.get();
-
-			// Add all MODIFICATION edges to the new face
-			for (const auto& e : edges)
-			{
-				if (e->get_state() == MODIFICATION) {
-					raw_face_ptr->edges.emplace(e.get());
-					e->faces.emplace(raw_face_ptr);
-					e->set_state(VALID);
-					assert(e->calculateState() == VALID);
-				}
-			}
-
-			// Add all MODIFICATION vertices to the new face
-			for (const auto& v : vertices)
-			{
-				if (v->get_state() == MODIFICATION) {
-					raw_face_ptr->vertices.emplace(v.get());
-					v->faces.emplace(raw_face_ptr);
-					v->set_state(VALID);
-				}
-			}
-
-			raw_face_ptr->owner_id = id;
-			raw_face_ptr->other_id = id_of_another_cell;
-			raw_face_ptr->other_shiftcode = another_shiftcode.get_code();
-			raw_face_ptr->set_state(VALID);
-			assert(raw_face_ptr->calculateState() == VALID);
-
-			// Cleanup after modifications is not needed right now. 
-			// It may be done after last cut.
-		}
-
-		/// @brief Update vertex distances from the cell center
-		/// @param fractocart Transformation matrix (fractional to Cartesian)
-		/// @return Pointer to the vertex with maximum distance
-		///
-		/// Calculates squared distances for vertices that haven't been computed yet,
-		/// and returns the vertex farthest from the center. Used for early exit
-		/// optimization during cell construction.
-		const Vertex* update_vertices_distances(const geometry::Matrix<FloatingPointType>& fractocart) {
-			const Vertex* ret = nullptr;
-			FloatingPointType m = FloatingPointType(0.0);
-			auto s = static_cast<uint32_t>(vertices.size());
-
-			for (uint32_t i = 0; i < s; i++)
-			{
-				if (vertices[i]->get_state() == State::DELETE)
-					continue;
-				auto& curdist = vertices[i]->distance;
-				if (curdist == FloatingPointType(0.0)) {
-					curdist = (fractocart * (vertices[i]->point - center)).rSq();
-				}
-				if (curdist > m) {
-					m = curdist;
-					ret = vertices[i].get();
-				}
-			}
-			assert(ret != nullptr);
-			return ret;
-		}
-	};
-
-	/// @brief Main class for constructing Voronoi diagrams from atomic positions
-	///
-	/// VoronoiDiagram constructs Voronoi cells for a set of input points (atoms) by:
-	/// 1. Initializing each cell as a cube centered at the point
-	/// 2. Finding neighboring points via a spatial grid and bonds
-	/// 3. Iteratively clipping each cell by planes perpendicular to its neighbors
-	/// 4. Extracting the final cell geometry
-	///
-	/// Note: Only cells marked with flags=true are fully computed. Others are left empty.
-	class VoronoiDiagram {
-	public:
-		/// @brief Floating-point type
-		using FloatingPointType = basic_types::FloatingPointType;
-		/// @brief 3D point type
-		using PointType = geometry::Point<FloatingPointType>;
-		/// @brief Voronoi cell type
-		using VoronCell = voronoi::Cell;
-		/// @brief Vector of points
-		using PointVector = ::std::vector<PointType>;
-		/// @brief Vector of cells
-		using CellVector = ::std::vector<VoronCell>;
-		/// @brief Vector of flags
-		using BoolVector = ::std::vector<bool>;
-		/// @brief Spatial grid for neighbor finding
-		using SpatialGrid = geometry::SpatialGrid<FloatingPointType>;
-		/// @brief Transformation matrix type
-		using Matrix = geometry::Matrix<FloatingPointType>;
-		/// @brief Sorted list of neighbor interactions (index, shiftcode, distance?)
-		using PointsSorted = std::vector<std::tuple<int, geometry::ShiftCode, FloatingPointType>>;
-		/// @brief Plane type
-		using PlaneType = geometry::Plane<FloatingPointType>;
-
-	private:
-		//Data
-		/// @brief Flags indicating which cells to compute
-		BoolVector flags_;
-		/// @brief Computed Voronoi cells
-		CellVector cells_;
-
-	public:
-		/// @brief Construct a Voronoi diagram from points and bonds
-		/// @param points_in_unit01 Atomic positions in fractional coordinates [0,1]
-		/// @param bonds List of bonds with periodic shifts
-		/// @param FtoC Transformation matrix (fractional to Cartesian coordinates)
-		/// @param flags Optional flags indicating which cells to compute (default: all true)
-		///
-		/// The constructor performs the complete Voronoi construction:
-		/// - Initializes cells for all points
-		/// - Finds interactions via bonds
-		/// - Sorts neighbors by distance
-		/// - Clips each cell by planes to neighboring atoms
-		///
-		/// Only cells with flags[i]=true are fully computed. This allows computing only
-		/// the asymmetric unit cells while using symmetry-expanded points for boundaries.
-		explicit VoronoiDiagram(const PointVector& points_in_unit01,
-								const std::vector<SpatialGrid::BondWithShift>& bonds,
-								const geometry::Cell<FloatingPointType>& unitcell,
-								const BoolVector& flags = BoolVector()) : flags_(flags) {
-			if (flags.empty()) {
-				flags_.resize(points_in_unit01.size(), true);
-			} else if (points_in_unit01.size() != flags_.size()) {
-				flags_.resize(points_in_unit01.size(), false);
-			}
-			add_points(points_in_unit01, flags_);
-			auto vec = find_interactions(bonds);
-			calculate_and_sort(vec, points_in_unit01, unitcell.fracToCart());
-			for (uint32_t i = 0; i < static_cast<uint32_t>(cells_.size()); i++)
-			{
-				if (flags_[i] == false)
-					continue;
-				manager(cells_[i], vec[i], points_in_unit01, unitcell);
-			}
-		}
-
-		/// @brief Extract the computed Voronoi cells
-		/// @return Vector of cells (moved out)
-		///
-		/// After calling this, the diagram is left in an empty state.
-		CellVector extractCells() noexcept {
-			return std::move(cells_);
-		}
-
-	private:
-		/// @brief Initialize cells for all points
-		/// @param points Atomic positions
-		/// @param flags Flags indicating which cells to compute
-		void add_points(const PointVector& points, const BoolVector& flags) noexcept {
-			cells_.reserve(points.size());
-			for (uint32_t i = 0; i < static_cast<uint32_t>(points.size()); i++)
-			{
-				if (flags[i]) {
-					cells_.emplace_back(points[i], i);
-				} else {
-					cells_.emplace_back();
-				}
-			}
-		}
-
-		/// @brief Find neighbor interactions from bonds
-		/// @param bonds List of bonds with shift codes
-		/// @return Vector of neighbor lists for each point
-		///
-		/// For each cell, creates a list of (neighbor_id, shiftcode, distance?) tuples.
-		std::vector<PointsSorted> find_interactions(const std::vector<SpatialGrid::BondWithShift>& bonds) noexcept {
-			std::vector<PointsSorted> ret(flags_.size());
-			for (auto& bond : bonds) {
-				// Skip incorrect bonds (self-bonds)
-				if (bond.first == bond.second)
-					continue;
-
-				// Add neighbor to first atom's list
-				if (flags_[bond.first] == true) {
-					ret[bond.first].emplace_back(bond.second, bond.shiftcode, FloatingPointType(0.0));
-				}
-				// Add neighbor to second atom's list (with inverse shift)
-				if (flags_[bond.second] == true) {
-					ret[bond.second].emplace_back(bond.first, geometry::ShiftCode::inverse(bond.shiftcode), FloatingPointType(0.0));
-				}
-			}
-			return ret;
-		}
-
-		/// @brief Calculate distances and sort neighbors for each cell
-		/// @param vec Neighbor lists (modified in-place)
-		/// @param points_in_unit01 Atomic positions
-		/// @param FtoC Fractional to Cartesian transformation
-		///
-		/// Computes squared distances to neighbors in Cartesian space and sorts
-		/// neighbors by increasing distance for each cell.
-		void calculate_and_sort(std::vector<PointsSorted>& vec, const PointVector& points_in_unit01, const Matrix& FtoC) {
-			auto vec_s = static_cast<uint32_t>(vec.size());
-			for (uint32_t i = 0; i < vec_s; i++)
-			{
-				// 1. Calculate distances
-				if (flags_[i] == false)
-					continue;
-				for (auto& [second, code, lengthsq] : vec[i])
-				{
-					lengthsq = (FtoC * (points_in_unit01[i] -
-										points_in_unit01[second] -
-										code.get_shift())).rSq();
-				}
-
-				// 2. Sort by distance
-				std::sort(vec[i].begin(), vec[i].end(),
-						  [](const typename PointsSorted::value_type& a,
-							 const typename PointsSorted::value_type& b) {
-								 return std::get<2>(a) < std::get<2>(b);
-						  });
-			}
-		}
-
-		/// @brief Construct a single Voronoi cell by clipping
-		/// @param cell Cell to modify
-		/// @param vec Sorted neighbor list
-		/// @param points_in_unit01 Atomic positions
-		/// @param FtoC Fractional to Cartesian transformation
-		///
-		/// Iteratively clips the cell by planes perpendicular to neighbors (sorted by distance).
-		/// Uses early exit optimization: stops when the nearest unprocessed neighbor is farther
-		/// than twice the distance to the farthest vertex of the current cell.
-		void manager(VoronCell& cell, const PointsSorted& vec, const PointVector& points_in_unit01, const geometry::Cell<FloatingPointType>& unitcell) const {
-			const Vertex* maxVert = cell.update_vertices_distances(unitcell.fracToCart());
-			auto maxVertDoubleDistanceSq = maxVert->distance * 4; // Squared double distance
-
-			for (auto& [second, code, lengthsq] : vec) {
-				// Update max vertex if it was deleted
-				if (maxVert->get_state() == State::DELETE) {
-					maxVert = cell.update_vertices_distances(unitcell.fracToCart());
-					maxVertDoubleDistanceSq = maxVert->distance * 4;
-				}
-
-				// Early exit: neighbor is too far to affect the cell
-				if (lengthsq > maxVertDoubleDistanceSq) {
-					return;
-				}
-
-				// Calculate clipping plane
-				auto sumsecond = points_in_unit01[second] + code.get_shift();
-
-				auto cartA = unitcell.fracToCart() * cell.center;
-				auto cartB = unitcell.fracToCart() * sumsecond;
-
-				auto normal_cart = cartA - cartB;
-
-				auto inter_frac = (cell.center + sumsecond) * FloatingPointType(0.5); // Midpoint
-				auto hkl = unitcell.fracToCart().TransposeMultiply(normal_cart);
-
-				PlaneType plane(inter_frac, hkl);
-
-
-				auto inter_cart = (cartA + cartB) * FloatingPointType(0.5);
-
-				PlaneType plane_cart(inter_cart, normal_cart);
-
-				PointType b = inter_cart;
-				PointType c = inter_cart;
-
-				auto nx = plane_cart.a[0];
-				auto ny = plane_cart.a[1];
-				auto nz = plane_cart.a[2];
-
-				if (std::abs(nx) > EPSILON) {
-					b[1] += 1.0;
-					b[0] -= ny / nx;
-
-					c[2] += 1.0;
-					c[0] -= nz / nx;
-				} else if (std::abs(ny) > 1e-9) {
-					b[0] += 1.0;
-
-					c[2] += 1.0; 
-					c[1] -= nz / ny; 
-				} else {
-					b[0] += 1.0;
-					c[1] += 1.0;
-				}
-
-				PlaneType plane_other(inter_frac, unitcell.cartToFrac() * b, unitcell.cartToFrac() * c);
-				if (plane_other.side(cell.center) < 0) {
-					plane_other.a[0] = -plane_other.a[0];
-					plane_other.a[1] = -plane_other.a[1];
-					plane_other.a[2] = -plane_other.a[2];
-					plane_other.a[3] = -plane_other.a[3];
-				}
-				
-				cell.clipByPlaneAndAddNewFace(plane_other, second, code);
-			}
-		}
-	};
-
-	/// @brief Fused Voronoi structure for merged/unified cells
-	///
-	/// VoronoiFused takes a collection of Voronoi cells and merges coincident vertices,
-	/// edges, and faces to create a unified polyhedral structure. This is useful for
-	/// visualization and further analysis of the Voronoi tessellation.
-	class VoronoiFused {
-	public:
-		/// @brief Floating-point type
-		using FloatingPointType = basic_types::FloatingPointType;
-		/// @brief 3D point type
-		using PointType = geometry::Point<FloatingPointType>;
-
-		/// @brief Polygon (face) in the fused structure
-		struct PolygonIn {
-			geometry::ShiftCode::ShiftPoint second_shift; ///< Shift code of the second atom
-			FloatingPointType area;                       ///< Area of Polygon
-			FloatingPointType solidangle;                 ///< Solid angle of Polygon
-			::std::vector<uint32_t>   vert_ids;           ///< Vertex indices forming the polygon
-			::std::vector<uint32_t>   edge_ids;           ///< Edge indices forming the polygon
-			::std::array<uint32_t, 2> atom_ids;           ///< IDs of the two atoms separated by this face
-		};
-
-		/// @brief Edge in the fused structure
-		struct EdgeIn {
-			::std::array<uint32_t, 2> vert_ids;   ///< Vertex indices at endpoints
-		};
-
-		/// @brief Polyhedron (cell) in the fused structure
-		struct Polyhedron {
-			FloatingPointType volume;
-			::std::vector<uint32_t>   vert_ids;   ///< Vertex indices in this polyhedron
-			::std::vector<uint32_t>   edge_ids;   ///< Edge indices in this polyhedron
-			::std::vector<uint32_t>   poly_ids;   ///< Polygon indices in this polyhedron
-			PointType center;
-		};
-
-		/// @brief Helper structure for sorting and merging vertices
-		struct SortEntry {
-			bool is_merged;                  ///< Whether this vertex was merged with others
-			std::vector<uint32_t> cIdx;      ///< Cell indices this vertex belongs to
-			FloatingPointType key;           ///< Sort key (sum of coordinates)
-			Vertex* ptr;                     ///< Pointer to original vertex
-		};
-
-	public:
-		//Data
-		/// @brief Unified vertex positions
-		::std::vector<PointType> vertices;
-		/// @brief Unified edges
-		::std::vector<EdgeIn> edges;
-		/// @brief Unified polygons (faces)
-		::std::vector<PolygonIn> polygons;
-		/// @brief Polyhedra (cells)
-		::std::vector<Polyhedron> polyhedra;
-
-	public:
-		/// @brief Construct a fused Voronoi structure from cells
-		/// @param cells Vector of Voronoi cells to merge
-		///
-		/// Performs the following operations:
-		/// 1. Merges coincident vertices across cells
-		/// 2. Merges duplicate edges
-		/// 3. Merges duplicate faces (polygons)
-		/// 4. Builds unified polyhedra (cells) referencing the merged geometry
-		explicit VoronoiFused(::std::vector<voronoi::Cell>& cells, const geometry::Matrix<FloatingPointType>& FtoC) {
-			uint32_t count_vertices = 0;
-			polyhedra.resize(cells.size());
-			for (uint32_t i = 0; i < cells.size(); i++) {
-				polyhedra[i].center = cells[i].center;
-			}
-
-			for (const auto& cell : cells) {
-				count_vertices += cell.vertices.size();
-			}
-
-
-			std::vector<SortEntry> sortentries;
-			sortentries.reserve(count_vertices);
-
-			// Collect all living vertices
-			for (const auto& cell : cells) {
-				for (const auto& vert : cell.vertices) {
-					if (vert->get_state() == State::DELETE)
-						continue;
-					sortentries.emplace_back(false,
-											 std::vector<uint32_t>(1, cell.id),
-											 vert->point[0] + vert->point[1] + vert->point[2],
-											 vert.get());
-					sortentries.back().cIdx.reserve(cells.size());
-				}
-			}
-
-			// Sort by coordinate sum (for efficient proximity search)
-			std::sort(sortentries.begin(), sortentries.end(), [](auto& a, auto& b) {
-				return a.key < b.key;
-			});
-
-			// Merge coincident vertices using two-pointer technique
-			count_vertices = static_cast<uint32_t>(sortentries.size());
-			uint32_t right = 0;
-			for (uint32_t left = 0; left < count_vertices; left++) {
-				if (sortentries[left].ptr == nullptr)
-					continue;
-				// Advance right pointer to include all vertices within EPSILON of left
-				for (; right < count_vertices; right++) {
-					if (sortentries[right].key - sortentries[left].key >= EPSILON)
-						break;
-				}
-				// Check for exact matches within the window
-				for (uint32_t iter = left + 1; iter < right; iter++) {
-					if (sortentries[iter].ptr == nullptr)
-						continue;
-					if (PointType::isSame(sortentries[left].ptr->point, sortentries[iter].ptr->point, EPSILON)) {
-						// Merge iter into left
-						unite_vertices(sortentries[left].ptr, sortentries[iter].ptr);
-						sortentries[iter].ptr = nullptr;
-						sortentries[left].is_merged = true;
-						sortentries[left].cIdx.insert(sortentries[left].cIdx.end(),
-													  sortentries[iter].cIdx.begin(),
-													  sortentries[iter].cIdx.end());
-						sortentries[iter].cIdx.clear();
-					}
-				}
-			}
-
-			// Remove deleted entries and finalize vertices
-			std::erase_if(sortentries, [](const auto& entry) {
-				return entry.ptr == nullptr;
-			});
-			count_vertices = static_cast<uint32_t>(sortentries.size());
-			vertices.reserve(sortentries.size());
-			for (uint32_t i = 0; i < count_vertices; ++i) {
-				sortentries[i].ptr->set_id(i);
-				vertices.emplace_back(sortentries[i].ptr->point);
-				std::sort(sortentries[i].cIdx.begin(), sortentries[i].cIdx.end());
-				for (auto& c : sortentries[i].cIdx) {
-					polyhedra[c].vert_ids.push_back(i);
-				}
-			}
-
-			// Merge edges (find and unite duplicates)
-			uint32_t count_edges = 0;
-			for (uint32_t i = 0; i < count_vertices; i++)
-			{
-				if (sortentries[i].is_merged == true) {
-					count_edges += find_dublicate_and_count_edges(sortentries[i].ptr);
-				} else {
-					count_edges += sortentries[i].ptr->edges.size();
-				}
-			}
-			count_edges >>= 1; // Divide by 2 (each edge counted twice)
-			edges.reserve(count_edges);
-
-			// Finalize edges
-			for (const auto& cell : cells) {
-				for (const auto& edge : cell.edges) {
-					if (edge->get_state() == State::DELETE)
-						continue;
-					edge->set_id(edges.size());
-					auto v1 = *(edge->vertices.begin());
-					auto v2 = edge->get_second_vertex(v1);
-					add_edge_to_polyhedra(v1->get_id(), v2->get_id(), edges.size(), sortentries);
-					edges.emplace_back(EdgeIn{{v1->get_id(), v2->get_id()}});
-				}
-			}
-
-			// Merge polygons (faces)
-			for (const auto& cell : cells) {
-				for (const auto& face : cell.faces) {
-					if (face->get_state() == State::DELETE)
-						continue;
-					// Skip duplicate internal faces (keep only one copy)
-					if (cells[face->other_id].vertices.empty() == false &&
-					   face->other_shiftcode.get_code() == 13 &&
-					   face->owner_id > face->other_id) {
-						continue;
-					}
-
-					// Create polygon entry
-					polyhedra[face->owner_id].poly_ids.push_back(polygons.size());
-					if (cells[face->other_id].vertices.empty() == false &&
-					    face->other_shiftcode.get_code() == 13) {
-						polyhedra[face->other_id].poly_ids.push_back(polygons.size());
-					}
-					polygons.emplace_back();
-					auto& cur_poly = polygons.back();
-					cur_poly.vert_ids.resize(face->vertices.size());
-					cur_poly.edge_ids.reserve(face->edges.size());
-					cur_poly.atom_ids = {face->owner_id, face->other_id};
-					for (const auto& edge : face->edges) {
-						cur_poly.edge_ids.push_back(edge->get_id());
-					}
-					reorder_vertices_and_edges_in_polygon(cur_poly);
-					cur_poly.second_shift = face->other_shiftcode.get_shift();
-
-					// Calculate area and solid angle
-					cur_poly.area = calculate_area(cur_poly, FtoC);
-					cur_poly.solidangle = calculate_solid_angle(cur_poly, FtoC);
-				}
-			}
-			// Calculate volumes
-			for (auto& p : polyhedra) {
-				p.volume = calculate_volume(p, FtoC);
-			}
-		}
-
-		/// @brief Merge two vertices into one
-		/// @param a Target vertex (will contain merged data)
-		/// @param b Source vertex (will be invalidated)
-		///
-		/// Updates all edges and faces referencing b to reference a instead,
-		/// then copies all connectivity information from b to a.
-		void unite_vertices(Vertex* a, Vertex* b) const {
-			// Check container type dependency
-			static_assert(std::is_same_v<cpplib::voronoi::Container<Vertex*>, std::unordered_set<Vertex*>>,
-						  "Method was written for case when Container == unordered_set. Rewrite method elsewhere.");
-			if (a == b) {
-				assert(false); // Should be unreachable
-				return;
-			}
-
-			// Update refs in edges
-			for (auto& edge : b->edges) {
-				edge->vertices.erase(b);
-				edge->vertices.insert(a);
-			}
-			// Update refs in faces
-			for (auto& face : b->faces) {
-				face->vertices.erase(b);
-				face->vertices.insert(a);
-			}
-			// Copy connectivity from b to a
-			a->edges.insert(b->edges.cbegin(), b->edges.cend());
-			a->faces.insert(b->faces.cbegin(), b->faces.cend());
-		}
-
-		/// @brief Merge two edges into one
-		/// @param a Target edge (will contain merged data)
-		/// @param b Source edge (will be marked for deletion)
-		///
-		/// Updates all faces referencing b to reference a instead,
-		/// then copies face connectivity from b to a. Vertex merging is not needed.
-		void unite_edges(Edge* a, Edge* b) const {
-			// Check container type dependency
-			static_assert(std::is_same_v<cpplib::voronoi::Container<Vertex*>, std::unordered_set<Vertex*>>,
-						  "Method was written for case when Container == unordered_set. Rewrite method elsewhere.");
-			if (a == b) {
-				assert(false); // Should be unreachable
-				return;
-			}
-			// Vertex copying is not necessary (vertices already merged)
-
-			// Update refs in faces
-			for (auto& face : b->faces) {
-				face->edges.erase(b);
-				face->edges.insert(a);
-			}
-			a->faces.insert(b->faces.cbegin(), b->faces.cend());
-			b->set_state(State::DELETE);
-		}
-
-		/// @brief Find and merge duplicate edges connected to a vertex
-		/// @param v Vertex to check
-		/// @return Count of unique edges after merging
-		///
-		/// Searches for edges connected to v that have the same endpoints
-		/// (i.e., duplicate edges) and merges them.
-		uint32_t find_dublicate_and_count_edges(const Vertex* v) const {
-			uint32_t count = v->edges.size();
-			auto left = v->edges.cbegin();
-			auto end = v->edges.cend();
-			for (; left != end; left++) {
-				auto cur_left = *left;
-				if (cur_left->get_state() == State::DELETE) {
-					continue;
-				}
-				auto second1 = cur_left->get_second_vertex(v)->get_id();
-				// Check all remaining edges
-				auto right = left;
-				right++;
-				for (; right != end; right++) {
-					auto cur_right = *right;
-					if (cur_right->get_state() == State::DELETE) {
-						continue;
-					}
-					auto second2 = cur_right->get_second_vertex(v)->get_id();
-					if (second1 == second2) {
-						// Found duplicate - merge them
-						unite_edges(*left, *right);
-						count--;
-					}
-				}
-			}
-			return count;
-		}
-
-
-		void add_edge_to_polyhedra(uint32_t a, uint32_t b, uint32_t edge, const std::vector<SortEntry>& sort_entries) {
-			uint32_t i1 = 0;
-			uint32_t i2 = 0;
-			uint32_t s1 = sort_entries[a].cIdx.size();
-			uint32_t s2 = sort_entries[b].cIdx.size();
-
-			while (i1 < s1 && i2 < s2) {
-				auto v1 = sort_entries[a].cIdx[i1];
-				auto v2 = sort_entries[b].cIdx[i2];
-				if (v1 == v2) {
-					polyhedra[v1].edge_ids.push_back(edge);
-					i1++;
-					i2++;
-				}
-				else if (v1 < v2) {
-					i1++;
-				}
-				else {
-					i2++;
-				}
-			}
-		}
-
-	private:
-		void reorder_vertices_and_edges_in_polygon(PolygonIn& p) {
-			assert(p.edge_ids.size() >= 3);
-			assert(p.edge_ids.size() == p.vert_ids.size());
-
-			auto current_edge = (edges[p.edge_ids[0]].vert_ids);
-			const auto base_vertex = current_edge[0];
-			auto next_vertex = current_edge[1];
-			const auto s = static_cast<uint32_t>(p.edge_ids.size());
-			const auto s1 = s - 1;
-
-			p.vert_ids[0] = base_vertex;
-			for (uint32_t i = 1; i < s1; i++)
-			{
-				assert(next_vertex != base_vertex);
-
-				p.vert_ids[i] = next_vertex;
-
-				for (uint32_t j = i; j < s; j++) {
-					auto v1 = edges[p.edge_ids[j]].vert_ids[0];
-					auto v2 = edges[p.edge_ids[j]].vert_ids[1];
-					if (v1 != next_vertex && v2 != next_vertex) {
-						continue;
-					}
-					if (v1 == next_vertex) {
-						next_vertex = v2;
-					} else {
-						next_vertex = v1;
-					}
-					std::swap(p.edge_ids[i], p.edge_ids[j]);
-					break;
-				}
-			}
-			p.vert_ids[s1] = next_vertex;
-		}
-
-		// Requires correct order of vertices in polygon
-		FloatingPointType calculate_area(const PolygonIn& p, const geometry::Matrix<FloatingPointType>& FtoC) const {
-			PointType center(0, 0, 0);
-
-			for (auto v : p.vert_ids) {
-				center += vertices[v];
-			}
-			center /= p.vert_ids.size();
-
-			std::vector<PointType> cart_verts;
-			cart_verts.reserve(p.vert_ids.size());
-
-			for (auto v : p.vert_ids) {
-				cart_verts.emplace_back(FtoC * (vertices[v] - center));
-			}
-
-			FloatingPointType area = PointType::Vector(cart_verts.front(), cart_verts.back()).r() ;
-			for (uint32_t i = 1; i < p.vert_ids.size(); i++) {
-				area += PointType::Vector(cart_verts[i], cart_verts[i - 1]).r();
-			}
-
-			return area * FloatingPointType(0.5);
-		}
-
-		// Requires correct order of vertices in polygon
-		FloatingPointType calculate_solid_angle(const PolygonIn& p, const geometry::Matrix<FloatingPointType>& FtoC) const {
-
-			const auto& realO = polyhedra[p.atom_ids[0]].center;
-
-			std::vector<PointType> cart_verts;
-			std::vector<FloatingPointType> cart_verts_r;
-			const auto cart_size = p.vert_ids.size();
-			cart_verts.reserve(cart_size);
-			cart_verts_r.reserve(cart_size);
-
-			for (uint32_t i = 0; i < cart_size; i++) {
-				cart_verts.emplace_back(FtoC * (vertices[p.vert_ids[i]] - realO));
-				cart_verts_r.emplace_back(cart_verts.back().r());
-			}
-
-			FloatingPointType angle = 0;
-			for (uint32_t i = 2; i < cart_size; i++) {
-				angle += atan2(abs(PointType::Scalar(cart_verts[0], PointType::Vector(cart_verts[i - 1], cart_verts[i]))),
-							   cart_verts_r[0]* cart_verts_r[i-1] * cart_verts_r[i] +
-							   PointType::Scalar(cart_verts[0], cart_verts[i - 1]) * cart_verts_r[i] +
-							   PointType::Scalar(cart_verts[0], cart_verts[i]) * cart_verts_r[i - 1] +
-							   PointType::Scalar(cart_verts[i - 1], cart_verts[i]) * cart_verts_r[0]);
-			}
-
-			return angle*2;
-		}
-
-		// Requires area to be calculated in polygons
-		FloatingPointType calculate_volume(const Polyhedron& p, const geometry::Matrix<FloatingPointType>& FtoC) const {
-			FloatingPointType volume = 0;
-
-			for (auto poly : p.poly_ids) {
-				auto i1 = polygons[poly].vert_ids[0];
-				auto i2 = polygons[poly].vert_ids[1];
-				auto i3 = polygons[poly].vert_ids[2];
-				geometry::Plane plane(FtoC * vertices[i1], FtoC * vertices[i2], FtoC * vertices[i3]);
-				volume += plane.distance(FtoC * p.center) * polygons[poly].area * FloatingPointType(1./3);
-			}
-
-			return volume;
-		}
-	};
-}
+
+    using LocalId = uint16_t;
+    using LocalIdx = uint16_t;
+    using AtomId = uint32_t;
+
+    using ExternalFloatType = basic_types::FloatingPointType;
+    using ExternalPointType = geometry::Point<ExternalFloatType>;
+    using ExternalUnitCell = geometry::Cell<ExternalFloatType>;
+
+    using InternalFloatType = double;
+
+    using PointType = geometry::Point<InternalFloatType>;
+    using MatrixType = geometry::Matrix<InternalFloatType>;
+    using ShiftCode = geometry::ShiftCode;
+    using UnitCell = geometry::Cell<InternalFloatType>;
+
+    constexpr LocalId INVALID_LOCAL_ID = std::numeric_limits<LocalId>::max();
+    constexpr AtomId  INVALID_ATOM_ID = std::numeric_limits<AtomId>::max();
+
+    struct alignas(32) Vertex {
+        PointType pos;
+        float     dist_sq = 0.0f;
+        LocalId   edge_hint = INVALID_LOCAL_ID;
+        uint16_t  _flags = 0;
+    };
+    static_assert(sizeof(Vertex) == 32, "Vertex must stay 32 bytes");
+
+    struct alignas(8) HalfEdge {
+        LocalId origin_vertex_id;
+        LocalId polygon_id;
+        LocalId next_edge_id;
+        LocalId twin_edge_id;
+    };
+    static_assert(sizeof(HalfEdge) == 8, "HalfEdge must fit in 8 bytes");
+
+    struct alignas(8) Polygon {
+        AtomId    other_cell;
+        LocalId   first_edge_id;
+        ShiftCode other_shift;
+        uint8_t   _pad = 0;
+    };
+    static_assert(sizeof(Polygon) == 8, "Polygon must fit in 8 bytes");
+
+    struct alignas(32) Polyhedron {
+        PointType         center;
+        InternalFloatType volume;
+    };
+    static_assert(sizeof(Polyhedron) <= 64, "Polyhedron should fit in one cache-line");
+
+} // namespace cpplib::voronoi
+
+// ============================================================================
+//  LEVEL 1: Technical Storage (SoA Container)
+// ============================================================================
+namespace cpplib::voronoi {
+
+    template <typename T, size_t MAX_POOL = 256>
+    class Storage {
+    public:
+        explicit Storage(LocalId max_id = MAX_POOL - 1,
+                         std::pmr::memory_resource* memory=std::pmr::get_default_resource())
+            : data_(memory),ids_(memory),mask_(static_cast<size_t>(max_id), INVALID_LOCAL_ID,memory) {
+        }
+
+        LocalIdx add(const T& obj) {
+            if (next_ >= mask_.size())
+                throw std::length_error("Voronoi: local topology capacity exceeded");
+            assert(mask_[next_] == INVALID_LOCAL_ID);
+            LocalIdx idx = static_cast<LocalIdx>(data_.size());
+            data_.push_back(obj);
+            try {
+                ids_.push_back(next_);
+            } catch (...) {
+                data_.pop_back();
+                throw;
+            }
+            mask_[next_] = idx;
+            ++next_;
+            return idx;
+        }
+
+        void remove_by_id(LocalId global_id) noexcept {
+            if (global_id >= mask_.size()) return;
+            LocalIdx idx = mask_[global_id];
+            if (idx == INVALID_LOCAL_ID) return;
+            LocalIdx last = static_cast<LocalIdx>(data_.size() - 1);
+            if (idx != last) {
+                data_[idx] = std::move(data_[last]);
+                ids_[idx] = ids_[last];
+                mask_[ids_[idx]] = idx;
+            }
+            data_.pop_back();
+            ids_.pop_back();
+            mask_[global_id] = INVALID_LOCAL_ID;
+        }
+
+        const T& get_by_id(LocalId g) const noexcept {
+            assert(g < mask_.size() && mask_[g] != INVALID_LOCAL_ID);
+            return data_[mask_[g]];
+        }
+        T& get_by_id(LocalId g) noexcept {
+            assert(g < mask_.size() && mask_[g] != INVALID_LOCAL_ID);
+            return data_[mask_[g]];
+        }
+        LocalIdx index_of(LocalId g) const noexcept {
+            assert(g < mask_.size() && mask_[g] != INVALID_LOCAL_ID);
+            return mask_[g];
+        }
+
+        const T* data() const noexcept {
+            return data_.data();
+        }
+        T* data()       noexcept {
+            return data_.data();
+        }
+        std::pmr::memory_resource* resource() const noexcept {return data_.get_allocator().resource();}
+        size_t   size() const noexcept {
+            return data_.size();
+        }
+        bool     empty() const noexcept {
+            return data_.empty();
+        }
+
+        template <typename Fn>
+        void for_each(Fn&& fn) {
+            for (size_t i = 0; i < data_.size(); ++i) fn(data_[i]);
+        }
+
+        LocalId get_id(LocalIdx index) const noexcept {
+            return ids_[index];
+        }
+
+        void clear() noexcept {
+            data_.clear(); ids_.clear();
+            std::fill(mask_.begin(), mask_.end(), INVALID_LOCAL_ID);
+            next_ = 0;
+        }
+        void reserve(size_t n) {
+            data_.reserve(n); ids_.reserve(n);
+        }
+
+    private:
+        std::pmr::vector<T>        data_;
+        std::pmr::vector<LocalId>  ids_;
+        std::pmr::vector<LocalIdx> mask_;
+        LocalId               next_ = 0;
+    };
+
+    struct PolyhedronData {
+        Storage<Vertex, 1024>   vert;
+        Storage<HalfEdge, 2048> edge;
+        Storage<Polygon, 1024>  face;
+        explicit PolyhedronData(std::pmr::memory_resource* memory=std::pmr::get_default_resource())
+            :vert(1023,memory),edge(2047,memory),face(1023,memory) {}
+
+        void clear() noexcept {
+            vert.clear(); edge.clear(); face.clear();
+        }
+        void reserve(size_t nv, size_t ne, size_t nf) {
+            vert.reserve(nv); edge.reserve(ne); face.reserve(nf);
+        }
+
+        LocalId add_vertex(const PointType& p, const PointType& center) {
+            Vertex v{};
+            v.pos = p;
+            v.dist_sq = static_cast<float>((p - center).rSq());
+            v.edge_hint = INVALID_LOCAL_ID;
+            v._flags = 0;
+            const LocalIdx idx = vert.add(v);
+            return static_cast<LocalId>(idx);
+        }
+        LocalId copy_vertex(const Vertex& src) {
+            const LocalIdx idx = vert.add(src);
+            return static_cast<LocalId>(idx);
+        }
+        LocalId add_halfedge(LocalId origin, LocalId poly, LocalId next, LocalId twin) {
+            HalfEdge h{};
+            h.origin_vertex_id = origin;
+            h.polygon_id = poly;
+            h.next_edge_id = next;
+            h.twin_edge_id = twin;
+            const LocalIdx idx = edge.add(h);
+            return static_cast<LocalId>(idx);
+        }
+        LocalId add_face(LocalId first_he, AtomId other_cell, ShiftCode shift) {
+            Polygon p{};
+            p.first_edge_id = first_he;
+            p.other_cell = other_cell;
+            p.other_shift = shift;
+            const LocalIdx idx = face.add(p);
+            return static_cast<LocalId>(idx);
+        }
+    };
+
+} // namespace cpplib::voronoi
+
+// ============================================================================
+//  LEVEL 2: Math Engine
+// ============================================================================
+namespace cpplib::voronoi {
+
+    struct MathEngine {
+        using PlaneType = geometry::Plane<InternalFloatType>;
+        static constexpr InternalFloatType EPS = static_cast<InternalFloatType>(1.0e-10);
+
+        static inline InternalFloatType triangle_area(const PointType& v1, const PointType& v2) noexcept {
+            return PointType::Vector(v1, v2).r() * InternalFloatType(0.5);
+        }
+
+        static inline PointType polygon_normal(const PolyhedronData& d, LocalId first_he) noexcept {
+            const HalfEdge& e0 = d.edge.get_by_id(first_he);
+            PointType v0 = d.vert.get_by_id(e0.origin_vertex_id).pos;
+            LocalId next_he = e0.next_edge_id;
+            PointType v1 = d.vert.get_by_id(d.edge.get_by_id(next_he).origin_vertex_id).pos;
+            InternalFloatType nx = 0, ny = 0, nz = 0;
+            while (true) {
+                nx += (v0[1] - v1[1]) * (v0[2] + v1[2]);
+                ny += (v0[2] - v1[2]) * (v0[0] + v1[0]);
+                nz += (v0[0] - v1[0]) * (v0[1] + v1[1]);
+                if (next_he == first_he) break;
+                v0 = v1;
+                const HalfEdge& e = d.edge.get_by_id(next_he);
+                next_he = e.next_edge_id;
+                v1 = d.vert.get_by_id(d.edge.get_by_id(next_he).origin_vertex_id).pos;
+            }
+            const InternalFloatType len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (len > EPS) {
+                nx /= len; ny /= len; nz /= len;
+            }
+            return PointType(nx, ny, nz);
+        }
+
+        static inline InternalFloatType polygon_area(const PolyhedronData& d, LocalId first_he) noexcept {
+            const HalfEdge& e0 = d.edge.get_by_id(first_he);
+            const PointType p0 = d.vert.get_by_id(e0.origin_vertex_id).pos;
+            const HalfEdge& e1 = d.edge.get_by_id(e0.next_edge_id);
+            PointType v1 = d.vert.get_by_id(e1.origin_vertex_id).pos - p0;
+            LocalId e2 = e1.next_edge_id;
+            InternalFloatType area = InternalFloatType(0);
+            while (e2 != first_he) {
+                const HalfEdge& e2_he = d.edge.get_by_id(e2);
+                const PointType p2 = d.vert.get_by_id(e2_he.origin_vertex_id).pos;
+                PointType v2 = p2 - p0;
+                area += triangle_area(v1, v2);
+                v1 = v2;
+                e2 = e2_he.next_edge_id;
+            }
+            return area;
+        }
+
+        static inline PlaneType polygon_plane(const PolyhedronData& d, LocalId first_he) noexcept {
+            const HalfEdge& e0 = d.edge.get_by_id(first_he);
+            const auto p=d.vert.get_by_id(e0.origin_vertex_id).pos;
+            const auto& e1=d.edge.get_by_id(e0.next_edge_id);
+            const auto& e2=d.edge.get_by_id(e1.next_edge_id);
+            auto n=PointType::Vector(d.vert.get_by_id(e1.origin_vertex_id).pos-p,
+                                     d.vert.get_by_id(e2.origin_vertex_id).pos-p);
+            if (n.rSq()<=EPS*EPS) n=polygon_normal(d,first_he);
+            PlaneType plane;
+            plane.a={n[0],n[1],n[2],-PointType::Scalar(n,p)};
+            return plane;
+        }
+
+        static inline InternalFloatType polygon_solid_angle(const PolyhedronData& d, LocalId first_he,
+                                                            const PointType& origin) noexcept {
+            const HalfEdge& e0 = d.edge.get_by_id(first_he);
+            const PointType v0 = d.vert.get_by_id(e0.origin_vertex_id).pos - origin;
+            const InternalFloatType r0 = v0.r();
+            LocalId next_he = e0.next_edge_id;
+            const PointType v1 = d.vert.get_by_id(d.edge.get_by_id(next_he).origin_vertex_id).pos - origin;
+            PointType         v_prev = v1;
+            InternalFloatType r_prev = v1.r();
+            InternalFloatType dot0_prev = PointType::Scalar(v0, v1);
+            next_he = d.edge.get_by_id(next_he).next_edge_id;
+            InternalFloatType angle = InternalFloatType(0);
+            while (next_he != first_he) {
+                const HalfEdge& he = d.edge.get_by_id(next_he);
+                const PointType v_curr = d.vert.get_by_id(he.origin_vertex_id).pos - origin;
+                const InternalFloatType r_curr = v_curr.r();
+                const InternalFloatType dot0_curr = PointType::Scalar(v0, v_curr);
+                const InternalFloatType cross = std::abs(PointType::Scalar(v0, PointType::Vector(v_prev, v_curr)));
+                const InternalFloatType denom =
+                    r0 * r_prev * r_curr + dot0_prev * r_curr + dot0_curr * r_prev +
+                    PointType::Scalar(v_prev, v_curr) * r0;
+                if (cross > EPS) angle += std::atan2(cross, denom);
+                v_prev = v_curr; r_prev = r_curr; dot0_prev = dot0_curr;
+                next_he = he.next_edge_id;
+            }
+            return angle * InternalFloatType(2);
+        }
+
+        static inline InternalFloatType cell_volume(const PolyhedronData& d, const PointType& center) noexcept {
+            const Polygon* polys = d.face.data();
+            const size_t   nf = d.face.size();
+            InternalFloatType volume = InternalFloatType(0);
+            for (size_t i = 0; i < nf; ++i) {
+                const LocalId fh = polys[i].first_edge_id;
+                const InternalFloatType area = polygon_area(d, fh);
+                if (area<=EPS) continue;
+                const auto              pl = polygon_plane(d, fh);
+                volume += area * std::abs(pl.distance(center));
+            }
+            return volume * InternalFloatType(1.0 / 3.0);
+        }
+    };
+
+} // namespace cpplib::voronoi
+
+// ============================================================================
+//  LEVEL 3: Topological Context
+// ============================================================================
+namespace cpplib::voronoi {
+
+    struct VoronoiCell {
+        Polyhedron     meta;
+        PolyhedronData topo;
+        bool           active = false;
+        explicit VoronoiCell(std::pmr::memory_resource* memory=std::pmr::get_default_resource()) :topo(memory) {}
+
+        void clear() noexcept {
+            meta = Polyhedron{}; topo.clear(); active = false;
+        }
+        void reserve(size_t nv, size_t ne, size_t nf) {
+            topo.reserve(nv, ne, nf);
+        }
+    };
+
+    struct VoronoiContext {
+        using GridType = geometry::SG<InternalFloatType>;
+
+        std::vector<VoronoiCell> cells;
+        GridType                 grid;
+
+        uint32_t max_neighbors = 12;
+        bool     use_pbc = true;
+        int      sup_x = 1, sup_y = 1, sup_z = 1;
+
+        void clear() noexcept {
+            cells.clear(); grid = GridType{};
+        }
+
+        VoronoiCell& cell(size_t i)       noexcept {
+            return cells[i];
+        }
+        const VoronoiCell& cell(size_t i) const noexcept {
+            return cells[i];
+        }
+        size_t             n_cells()      const noexcept {
+            return cells.size();
+        }
+
+        const GridType& spatial_grid() const noexcept {
+            return grid;
+        }
+
+        void rebuildGrid(const std::vector<PointType>& points_frac,
+                         const UnitCell& cell_def,
+                         InternalFloatType cutoff,
+                         bool use_pbc_flag)
+        {
+            grid = GridType(cell_def, use_pbc_flag);
+            grid.updateCellAndPoints(points_frac, cutoff, cell_def);
+            use_pbc = use_pbc_flag;
+        }
+
+        static void recompute_cell_metrics(VoronoiCell& c) noexcept {
+            c.meta.volume = MathEngine::cell_volume(c.topo, c.meta.center);
+        }
+
+        struct Stats {
+            size_t n_cells = 0;
+            size_t n_active_cells = 0;
+            size_t n_vertices = 0;
+            size_t n_edges = 0;
+            size_t n_faces = 0;
+            InternalFloatType total_volume = InternalFloatType(0);
+        };
+
+        Stats get_stats() const noexcept {
+            Stats s;
+            s.n_cells = cells.size();
+            for (const auto& c : cells) {
+                if (!c.active) continue;
+                ++s.n_active_cells;
+                s.n_vertices += c.topo.vert.size();
+                s.n_edges += c.topo.edge.size();
+                s.n_faces += c.topo.face.size();
+                s.total_volume += c.meta.volume;
+            }
+            return s;
+        }
+    };
+
+} // namespace cpplib::voronoi
+
+// ============================================================================
+//  LEVEL 4: Orchestrator
+// ============================================================================
+namespace cpplib::voronoi {
+
+    class VoronoiFused;
+
+    // ============================================================================
+    //  VoronoiPipeline
+    // ============================================================================
+    struct VoronoiBuildDiagnostics {
+        uint64_t candidates=0,clipped=0,partition_failures=0,missing_pair_cuts=0;
+        VoronoiBuildDiagnostics& operator+=(const VoronoiBuildDiagnostics& r) {
+            candidates+=r.candidates;clipped+=r.clipped;partition_failures+=r.partition_failures;
+            missing_pair_cuts+=r.missing_pair_cuts;
+            return *this;
+        }
+    };
+
+    struct PartitionValidation {
+        uint64_t seed_faces=0, mismatched_faces=0, empty_cells=0;
+        double volume=0, expected_volume=0;
+        bool full_periodic=false, volume_matches=true;
+        bool ok() const noexcept {
+            return seed_faces==0 && mismatched_faces==0 && empty_cells==0 && volume_matches;
+        }
+    };
+
+    struct VoronoiPipeline {
+    private:
+        struct MidpointCuts { struct Scratch {}; };
+    public:
+
+        struct Config {
+            bool early_stopping=true;
+            bool collect_diagnostics=false;
+            bool validate_partition=false;
+        };
+
+
+        Config         config;
+        VoronoiContext context;
+        WorkerPool* pool = nullptr;
+
+        const VoronoiBuildDiagnostics& diagnostics() const noexcept { return diagnostics_; }
+
+        // ------------------------------------------------------------------
+        //  Public entry: full build.
+        // ------------------------------------------------------------------
+        template <typename ExtT = ExternalFloatType>
+        void build(const std::vector<geometry::Point<ExtT>>& points_frac,
+                   const geometry::Cell<ExtT>& cell_def,
+                   ExtT cutoff,
+                   bool use_pbc_flag = true,
+                   const std::vector<uint8_t>* selected = nullptr)
+        {
+            if constexpr (std::is_same_v<ExtT, InternalFloatType>) {
+                build_internal(points_frac, cell_def, cutoff, use_pbc_flag, selected);
+            } else {
+                std::vector<PointType> internal_pts(points_frac.size());
+                for (size_t i = 0; i < points_frac.size(); ++i)
+                    internal_pts[i] = PointType(points_frac[i]);
+                UnitCell internal_cell = to_internal_cell(cell_def);
+                build_internal(internal_pts, internal_cell, cutoff, use_pbc_flag, selected);
+            }
+        }
+
+        template <typename ExtT>
+        static UnitCell to_internal_cell(const geometry::Cell<ExtT>& ext) {
+            return UnitCell(
+                static_cast<InternalFloatType>(ext.lat_dir(0)),
+                static_cast<InternalFloatType>(ext.lat_dir(1)),
+                static_cast<InternalFloatType>(ext.lat_dir(2)),
+                static_cast<InternalFloatType>(ext.getAngleGrad(0)),
+                static_cast<InternalFloatType>(ext.getAngleGrad(1)),
+                static_cast<InternalFloatType>(ext.getAngleGrad(2)),
+                /*is_grad=*/true);
+        }
+
+        template<class PlanePolicy>
+        void buildWithPlanePolicy(const std::vector<PointType>& points_frac,const UnitCell& cell_def,
+                                  InternalFloatType cutoff,PlanePolicy& policy,
+                                  const std::vector<uint8_t>* selected=nullptr) {
+            build_internal(points_frac,cell_def,cutoff,true,selected,&policy);
+        }
+
+        void buildPeriodicWithCutCycles(const std::vector<PointType>& points_frac,const UnitCell& cell_def,
+                                       InternalFloatType cutoff,const std::vector<uint8_t>* selected=nullptr) {
+            build_internal<MidpointCuts,true>(points_frac,cell_def,cutoff,true,selected);
+        }
+
+        template<class PlanePolicy=MidpointCuts,bool link_cut_cycle=false>
+        void build_internal(const std::vector<PointType>& points_frac,
+                            const UnitCell& cell_def,
+                            InternalFloatType cutoff,
+                            bool use_pbc_flag = true,
+                            const std::vector<uint8_t>* selected = nullptr,
+                            PlanePolicy* policy = nullptr)
+        {
+            if (selected && selected->size() != points_frac.size())
+                throw std::invalid_argument("Voronoi: selection must match the site count");
+
+            build_failed_=true; // Includes allocation/worker failures before publication.
+            periodic_=use_pbc_flag;
+            diagnostics_={};
+            cell_diagnostics_.clear();
+            if (config.collect_diagnostics) cell_diagnostics_.resize(points_frac.size());
+
+            context.clear();
+            const size_t n = points_frac.size();
+            context.cells.resize(n);
+
+            context.rebuildGrid(points_frac, cell_def, cutoff, use_pbc_flag);
+
+            auto construct = [&](size_t i, WorkerScratch& scratch,typename PlanePolicy::Scratch& cuts) {
+                if (selected && !(*selected)[i]) return;
+                build_single_cell<PlanePolicy,link_cut_cycle>(
+                    scratch.temporary_cell,static_cast<AtomId>(i),points_frac,cutoff,scratch,policy,cuts);
+                // Copy to the output's allocator; no arena allocation escapes.
+                context.cells[i]=scratch.temporary_cell;
+                if (!cell_diagnostics_.empty()) cell_diagnostics_[i]=scratch.diagnostics;
+                context.cells[i].active = true;
+            };
+            if constexpr (std::is_same_v<PlanePolicy,MidpointCuts>) {
+                for_each_cell(n,[&](size_t i,WorkerScratch& scratch) {
+                    MidpointCuts::Scratch cuts;
+                    construct(i,scratch,cuts);
+                });
+            } else {
+                policy->validate(n);
+                policy->prepareLookup(context.spatial_grid(),pool,selected);
+                struct Scratch {
+                    WorkerScratch mesh;
+                    typename PlanePolicy::Scratch cuts;
+                    explicit Scratch(std::pmr::memory_resource* memory):mesh(memory),cuts(memory) {}
+                };
+                if (pool) {
+                    pool->parallel_for<Scratch>(n,[](WorkerContext& worker){return Scratch(worker.memory);},
+                        [&](size_t i,Scratch& scratch){construct(i,scratch.mesh,scratch.cuts);},"voronoi.cells");
+                } else {
+                    Scratch scratch(std::pmr::get_default_resource());
+                    for(size_t i=0;i<n;++i) construct(i,scratch.mesh,scratch.cuts);
+                }
+            }
+
+            for (const auto& d:cell_diagnostics_) diagnostics_+=d;
+            auto do_metrics = [&](size_t i, EmptyScratch&) {
+                if (context.cells[i].active)
+                    VoronoiContext::recompute_cell_metrics(context.cells[i]);
+                };
+            if (pool) {
+                pool->parallel_for<EmptyScratch>(n, [] { return EmptyScratch{}; }, do_metrics,"voronoi.metrics");
+            } else {
+                EmptyScratch s;
+                for (size_t i = 0; i < n; ++i) do_metrics(i, s);
+            }
+            if (config.validate_partition) {
+                const auto validation=validatePartition();
+                if (validation.full_periodic && !validation.ok()) {
+                    ++diagnostics_.partition_failures;
+                    build_failed_=true;
+                    throw std::runtime_error("Voronoi: cells do not form a consistent periodic partition");
+                }
+            }
+            build_failed_=false;
+        }
+
+        template <typename ExtT = ExternalFloatType>
+        void update(const std::vector<geometry::Point<ExtT>>& points_frac) {
+            if constexpr (std::is_same_v<ExtT, InternalFloatType>) {
+                update_internal(points_frac);
+            } else {
+                std::vector<PointType> internal_pts(points_frac.size());
+                for (size_t i = 0; i < points_frac.size(); ++i)
+                    internal_pts[i] = PointType(points_frac[i]);
+                update_internal(internal_pts);
+            }
+        }
+
+        void update_internal(const std::vector<PointType>& points_frac) {
+            const size_t n = points_frac.size();
+            if (n > context.cells.size())
+                throw std::invalid_argument("Voronoi: more update coordinates than cells");
+            const MatrixType& FtoC = context.spatial_grid().frac_to_cart();
+
+            auto do_update = [&](size_t i, EmptyScratch&) {
+                if (!context.cells[i].active) return;
+                context.cells[i].meta.center = FtoC * points_frac[i];
+                VoronoiContext::recompute_cell_metrics(context.cells[i]);
+                };
+            if (pool) {
+                pool->parallel_for<EmptyScratch>(n, [] { return EmptyScratch{}; }, do_update,"voronoi.update");
+            } else {
+                EmptyScratch s;
+                for (size_t i = 0; i < n; ++i) do_update(i, s);
+            }
+        }
+
+        size_t                n_cells() const noexcept {
+            return context.n_cells();
+        }
+        VoronoiContext::Stats stats()   const noexcept {
+            return context.get_stats();
+        }
+        const VoronoiCell& cell(size_t i) const noexcept {
+            return context.cell(i);
+        }
+        const VoronoiContext& ctx()     const noexcept {
+            return context;
+        }
+
+        VoronoiFused fuse() const;
+
+        // Validate raw polyhedra before fusion can merge mismatching faces.
+        // Range checks can use the inexpensive cell and seed-face counts alone.
+        // With check_twins disabled, mismatched_faces has not been measured.
+        PartitionValidation validatePartition(bool check_twins=true) const {
+            PartitionValidation report;
+            const auto& grid=context.spatial_grid();
+            const auto& shifts=grid.geometry().shift_cart;
+            size_t active=0;
+            auto vertices=[](const PolyhedronData& topology,const Polygon& polygon) {
+                std::vector<PointType> result;
+                auto h=polygon.first_edge_id;
+                do {
+                    const auto& edge=topology.edge.get_by_id(h);
+                    result.push_back(topology.vert.get_by_id(edge.origin_vertex_id).pos);
+                    h=edge.next_edge_id;
+                } while(h!=polygon.first_edge_id);
+                return result;
+            };
+            for (AtomId i=0;i<context.cells.size();++i) {
+                const auto& c=context.cells[i];
+                if (!c.active) continue;
+                ++active; report.volume+=c.meta.volume;
+                if (c.topo.vert.size()<4 || !(c.meta.volume>0)) ++report.empty_cells;
+                for (size_t f=0;f<c.topo.face.size();++f) {
+                    const auto& face=c.topo.face.data()[f];
+                    if (face._pad&1) {if (periodic_) ++report.seed_faces; continue;}
+                    if (!check_twins) continue;
+                    if (face.other_cell>=context.cells.size() || !context.cells[face.other_cell].active) continue;
+                    const auto& other=context.cells[face.other_cell];
+                    const auto code=face.other_shift.get_code();
+                    const Polygon* twin=nullptr;
+                    for (size_t j=0;j<other.topo.face.size();++j) {
+                        const auto& candidate=other.topo.face.data()[j];
+                        if (!(candidate._pad&1) && candidate.other_cell==i &&
+                            candidate.other_shift.get_code()==ShiftCode::inverse(code)) {twin=&candidate;break;}
+                    }
+                    if (!twin) {++report.mismatched_faces;continue;}
+                    const auto a=vertices(c.topo,face), b=vertices(other.topo,*twin);
+                    bool same=a.size()==b.size();
+                    for (const auto& p:a) {
+                        bool found=false;
+                        for (const auto& q:b)
+                            if ((p-q-shifts[code]).rSq()<1e-14) {found=true;break;}
+                        same=same && found;
+                    }
+                    if (!same) ++report.mismatched_faces;
+                }
+            }
+            report.full_periodic=periodic_ && active==context.cells.size() && active>0;
+            report.expected_volume=std::abs(grid.frac_to_cart().Det());
+            if (report.full_periodic)
+                report.volume_matches=std::isfinite(report.volume) &&
+                    std::abs(report.volume-report.expected_volume)<=1e-7*std::max(1.,report.expected_volume);
+            return report;
+        }
+
+    private:
+        VoronoiBuildDiagnostics diagnostics_;
+        std::vector<VoronoiBuildDiagnostics> cell_diagnostics_;
+        bool build_failed_=false;
+        bool periodic_=false;
+        struct WorkerScratch {
+            VoronoiCell temporary_cell;
+            VoronoiBuildDiagnostics diagnostics;
+            std::pmr::vector<geometry::SG<InternalFloatType>::Neighbor> cand;
+            std::pmr::vector<uint8_t> state;
+            std::pmr::vector<LocalId> vmap;
+            std::pmr::vector<LocalId> cross_vert;
+            std::pmr::vector<LocalId> plane_verts;
+            std::pmr::vector<size_t>  he_li;
+            std::pmr::vector<size_t>  v_li;
+            std::pmr::vector<LocalId> new_cycle;
+            std::pmr::vector<LocalId> he_ids;
+            std::pmr::vector<LocalId> twin_a;
+            std::pmr::vector<LocalId> twin_b;
+            explicit WorkerScratch(std::pmr::memory_resource* memory=std::pmr::get_default_resource())
+                :temporary_cell(memory),cand(memory),state(memory),
+                 vmap(memory),cross_vert(memory),plane_verts(memory),he_li(memory),v_li(memory),
+                 new_cycle(memory),he_ids(memory),twin_a(memory),twin_b(memory) {}
+        };
+        struct EmptyScratch {
+        };
+
+        template <typename Fn>
+        void for_each_cell(size_t n, const Fn& fn) const {
+            if (pool) {
+                pool->parallel_for<WorkerScratch>(
+                    n, [](WorkerContext& worker) { return WorkerScratch{worker.memory}; }, fn,"voronoi.cells");
+            } else {
+                WorkerScratch scratch;
+                for (size_t i = 0; i < n; ++i) fn(i, scratch);
+            }
+        }
+
+        enum class VertexSide : uint8_t {
+            Delete = 0,
+            Keep = 1,
+            OnPlane = 2,
+        };
+
+
+        struct CanonicalPlane {
+            PointType         normal;
+            InternalFloatType d;     
+        };
+
+        static inline CanonicalPlane make_canonical_bisector(
+            const PointType& c_min, const PointType& c_max_shifted) noexcept
+        {
+            const PointType mid = (c_min + c_max_shifted) * InternalFloatType(0.5);
+            const auto displacement = c_max_shifted - c_min;
+            const auto n = displacement / std::hypot(displacement[0], displacement[1], displacement[2]);
+            CanonicalPlane  p;
+            p.normal = n;
+            p.d = -PointType::Scalar(n, mid);
+            return p;
+        }
+
+        static inline InternalFloatType canonical_side(
+            const CanonicalPlane& p, const PointType& v) noexcept
+        {
+            InternalFloatType s = std::fma(p.normal[0], v[0], p.d);
+            s = std::fma(p.normal[1], v[1], s);
+            s = std::fma(p.normal[2], v[2], s);
+            return s;
+        }
+
+        // ==================================================================
+        //  Per-cell construction
+        // ==================================================================
+        template<class PlanePolicy,bool link_cut_cycle>
+        void build_single_cell(VoronoiCell& cell, AtomId atom_id,
+                               const std::vector<PointType>& points_frac,
+                               InternalFloatType cutoff,
+                               WorkerScratch& scratch,const PlanePolicy* policy,
+                               typename PlanePolicy::Scratch& cuts) const
+        {
+            cell.clear();
+            scratch.diagnostics={};
+            cell.reserve(64, 192, 64);
+
+            const auto& grid = context.spatial_grid();
+            const MatrixType& FtoC = grid.frac_to_cart();
+            cell.meta.center = FtoC * points_frac[atom_id];
+
+            auto& cand = scratch.cand;
+            cand.clear();
+            grid.for_each_neighbor(static_cast<uint32_t>(atom_id),
+                                   [&](const geometry::SG<InternalFloatType>::Neighbor& nb) {
+                                       cand.push_back(nb);
+                                   });
+            std::sort(cand.begin(),cand.end(),[](const auto& a,const auto& b) {
+                return a.dist_sq<b.dist_sq;
+            });
+
+            seed_box(cell, cutoff, scratch);
+            InternalFloatType max_vd_sq = max_vertex_dist_sq(cell);
+
+            const auto& geom = grid.geometry();
+
+            for (const auto& nb : cand) {
+                if constexpr (std::is_same_v<PlanePolicy,MidpointCuts>) {
+                    if (config.early_stopping && nb.dist_sq>4*max_vd_sq) break;
+                }
+                if (config.collect_diagnostics) ++scratch.diagnostics.candidates;
+
+                const AtomId a_cur = atom_id;
+                const AtomId a_nb = static_cast<AtomId>(nb.idx);
+                const bool   current_is_min = (a_cur < a_nb) ||
+                    (a_cur==a_nb && nb.shiftcode.get_code()<ShiftCode::inverse(nb.shiftcode.get_code()));
+
+                const AtomId a_min = current_is_min?a_cur:a_nb;
+                const AtomId a_max = current_is_min?a_nb:a_cur;
+
+                const uint8_t s_cur_to_nb = nb.shiftcode.get_code();
+                const uint8_t s_min_to_max = current_is_min
+                    ?s_cur_to_nb
+                    :ShiftCode::inverse(s_cur_to_nb);
+
+                const PointType c_min = FtoC * points_frac[a_min];
+                const PointType c_max_shifted = FtoC * points_frac[a_max]
+                    + geom.shift_cart[s_min_to_max];
+
+                CanonicalPlane bisector;
+                if constexpr (std::is_same_v<PlanePolicy,MidpointCuts>) {
+                    if (c_min.a == c_max_shifted.a) continue;
+                    bisector=make_canonical_bisector(c_min,c_max_shifted);
+                } else {
+                    const auto normal=c_max_shifted-c_min;
+                    const double distance=normal.r();
+                    if (!(distance>0) || !std::isfinite(distance))
+                        throw std::invalid_argument("Voronoi: coincident or invalid sites in pair plane construction");
+                    // Shifted planes are not ordered by interatomic distance.
+                    const auto minimum=policy->locate(a_min,a_max,distance,cuts);
+                    if (!minimum.hasInteriorCut(distance)) {
+                        ++scratch.diagnostics.missing_pair_cuts;
+                        continue;
+                    }
+                    const auto unit=normal/distance;
+                    bisector={unit,-PointType::Scalar(unit,c_min+unit*minimum.distance)};
+                }
+                if (!current_is_min)
+                    bisector.d += PointType::Scalar(bisector.normal,geom.shift_cart[s_min_to_max]);
+
+                const InternalFloatType plane_sign = current_is_min
+                    ?InternalFloatType(-1)
+                    :InternalFloatType(+1);
+
+                if (clip_by_plane<link_cut_cycle>(cell, bisector, plane_sign,
+                                  a_nb, nb.shiftcode, scratch))
+                {
+                    if (config.collect_diagnostics) ++scratch.diagnostics.clipped;
+                    max_vd_sq = max_vertex_dist_sq(cell);
+                }
+            }
+        }
+
+        // ==================================================================
+        //  clip_by_plane
+        // ==================================================================
+        template<bool link_cut_cycle>
+        bool clip_by_plane(VoronoiCell& cell,
+                           const CanonicalPlane& plane,
+                           InternalFloatType plane_sign,
+                           AtomId other_cell,
+                           ShiftCode other_shift,
+                           WorkerScratch& scratch) const
+        {
+            const PolyhedronData& old = cell.topo;
+
+            if (!classify_vertices(old, plane, plane_sign, scratch.state))
+                return false;
+
+            PolyhedronData fresh(cell.topo.vert.resource());
+            fresh.reserve(old.vert.size() + 16,
+                          old.edge.size() + 32,
+                          old.face.size() + 4);
+
+            copy_surviving_vertices(old, scratch.state, fresh, scratch.vmap);
+
+            find_plane_crossings<link_cut_cycle>(old, scratch.state, plane, plane_sign,
+                                 cell.meta.center, fresh,
+                                 scratch.cross_vert, scratch.plane_verts, scratch.vmap);
+
+            rebuild_surviving_faces(old, scratch.state, scratch.vmap,
+                                    scratch.cross_vert, fresh, scratch);
+
+            if constexpr(link_cut_cycle) {
+                rebuild_twins(fresh,scratch);
+                add_cut_face_from_open_edges(fresh,other_cell,other_shift,scratch);
+            } else {
+                add_cutting_face(fresh, plane, plane_sign, cell.meta.center,
+                                 scratch.plane_verts, other_cell, other_shift, scratch);
+            }
+
+            rebuild_twins(fresh, scratch);
+
+            cell.topo = std::move(fresh);
+            return true;
+        }
+
+        static bool classify_vertices(const PolyhedronData& old,
+                                      const CanonicalPlane& plane,
+                                      InternalFloatType plane_sign,
+                                      std::pmr::vector<uint8_t>& state)
+        {
+            constexpr InternalFloatType ON_PLANE_EPS = InternalFloatType(1e-8);
+
+            const size_t nv = old.vert.size();
+            state.resize(nv);
+
+            bool any_deleted = false;
+            for (size_t i = 0; i < nv; ++i) {
+                const InternalFloatType s =
+                    plane_sign * canonical_side(plane, old.vert.data()[i].pos);
+                if (s < -ON_PLANE_EPS) {
+                    state[i] = static_cast<uint8_t>(VertexSide::Delete);
+                    any_deleted = true;
+                } else if (s < ON_PLANE_EPS) {
+                    state[i] = static_cast<uint8_t>(VertexSide::OnPlane);
+                } else {
+                    state[i] = static_cast<uint8_t>(VertexSide::Keep);
+                }
+            }
+            return any_deleted;
+        }
+
+        static void copy_surviving_vertices(const PolyhedronData& old,
+                                            const std::pmr::vector<uint8_t>& state,
+                                            PolyhedronData& fresh,
+                                            std::pmr::vector<LocalId>& vmap)
+        {
+            const size_t nv = old.vert.size();
+            vmap.assign(nv, INVALID_LOCAL_ID);
+
+            const auto del = static_cast<uint8_t>(VertexSide::Delete);
+            for (size_t i = 0; i < nv; ++i) {
+                if (state[i] != del)
+                    vmap[i] = fresh.copy_vertex(old.vert.data()[i]);
+            }
+        }
+
+        template<bool link_cut_cycle>
+        static void find_plane_crossings(const PolyhedronData& old,
+                                         const std::pmr::vector<uint8_t>& state,
+                                         const CanonicalPlane& plane,
+                                         InternalFloatType plane_sign,
+                                         const PointType& cell_center,
+                                         PolyhedronData& fresh,
+                                         std::pmr::vector<LocalId>& cross_vert,
+                                         std::pmr::vector<LocalId>& plane_verts,
+                                         const std::pmr::vector<LocalId>& vmap)
+        {
+            const size_t ne = old.edge.size();
+            cross_vert.assign(ne, INVALID_LOCAL_ID);
+            plane_verts.clear();
+            plane_verts.reserve(16);
+
+            const auto del = static_cast<uint8_t>(VertexSide::Delete);
+            const auto on_plane = static_cast<uint8_t>(VertexSide::OnPlane);
+            if constexpr (!link_cut_cycle)
+                for (size_t i = 0; i < state.size(); ++i)
+                    if (state[i] == on_plane) plane_verts.push_back(vmap[i]);
+
+            for (size_t hi = 0; hi < ne; ++hi) {
+                if (cross_vert[hi] != INVALID_LOCAL_ID) continue;
+
+                const HalfEdge& h = old.edge.data()[hi];
+                const size_t o_li = old.vert.index_of(h.origin_vertex_id);
+                const size_t n_li = old.vert.index_of(
+                    old.edge.get_by_id(h.next_edge_id).origin_vertex_id);
+
+                if (state[o_li] == del) continue;
+                if (state[n_li] != del) continue;
+                if (state[o_li] == on_plane) continue;
+
+                const PointType& pa = old.vert.data()[o_li].pos;
+                const PointType& pb = old.vert.data()[n_li].pos;
+
+                const InternalFloatType sa =
+                    plane_sign * canonical_side(plane, pa);
+                const InternalFloatType sb =
+                    plane_sign * canonical_side(plane, pb);
+
+                const InternalFloatType t = std::clamp(sa / (sa - sb), InternalFloatType(0), InternalFloatType(1));
+                const PointType P = pa + (pb - pa) * t;
+
+                const LocalId vid = fresh.add_vertex(P, cell_center);
+                cross_vert[hi] = vid;
+                plane_verts.push_back(vid);
+
+                const LocalId twin = h.twin_edge_id;
+                if (twin != INVALID_LOCAL_ID) {
+                    const size_t twin_li = old.edge.index_of(twin);
+                    cross_vert[twin_li] = vid;
+                }
+            }
+        }
+
+        static void rebuild_surviving_faces(const PolyhedronData& old,
+                                            const std::pmr::vector<uint8_t>& state,
+                                            const std::pmr::vector<LocalId>& vmap,
+                                            const std::pmr::vector<LocalId>& cross_vert,
+                                            PolyhedronData& fresh,
+                                            WorkerScratch& scratch)
+        {
+            auto& he_li = scratch.he_li;
+            auto& v_li = scratch.v_li;
+            auto& new_cycle = scratch.new_cycle;
+
+            const auto del = static_cast<uint8_t>(VertexSide::Delete);
+
+            for (size_t fi = 0; fi < old.face.size(); ++fi) {
+                const Polygon& old_f = old.face.data()[fi];
+
+                he_li.clear();
+                {
+                    LocalId cur = old_f.first_edge_id;
+                    do {
+                        he_li.push_back(old.edge.index_of(cur));
+                        cur = old.edge.data()[he_li.back()].next_edge_id;
+                    } while (cur != old_f.first_edge_id);
+                }
+
+                v_li.resize(he_li.size());
+                for (size_t k = 0; k < he_li.size(); ++k)
+                    v_li[k] = old.vert.index_of(
+                        old.edge.data()[he_li[k]].origin_vertex_id);
+
+                bool any_survivor = false;
+                for (size_t v:v_li)
+                    if (state[v] != del) {
+                        any_survivor = true; break;
+                    }
+                if (!any_survivor) continue;
+
+                const size_t n = v_li.size();
+                new_cycle.clear();
+                new_cycle.reserve(n + 2);
+
+                for (size_t k = 0; k < n; ++k) {
+                    const size_t v_here = v_li[k];
+                    const size_t v_prev = v_li[(k + n - 1) % n];
+                    const size_t v_next = v_li[(k + 1) % n];
+
+                    if (state[v_here] == del) continue;
+
+                    if (state[v_prev] == del) {
+                        const size_t he_prev = he_li[(k + n - 1) % n];
+                        const LocalId cv = cross_vert[he_prev];
+                        if (cv != INVALID_LOCAL_ID) new_cycle.push_back(cv);
+                    }
+                    new_cycle.push_back(vmap[v_here]);
+                    if (state[v_next] == del) {
+                        const LocalId cv = cross_vert[he_li[k]];
+                        if (cv != INVALID_LOCAL_ID) new_cycle.push_back(cv);
+                    }
+                }
+                if (new_cycle.size() < 3) continue;
+                const auto face=add_face_cycle(fresh, old_f.other_cell, old_f.other_shift,
+                               new_cycle, scratch.he_ids);
+                fresh.face.get_by_id(face)._pad=old_f._pad;
+            }
+        }
+
+        static void add_cutting_face(PolyhedronData& fresh,
+                                     const CanonicalPlane& plane,
+                                     InternalFloatType plane_sign,
+                                     const PointType& cell_center,
+                                     std::pmr::vector<LocalId>& plane_verts,
+                                     AtomId other_cell,
+                                     ShiftCode other_shift,
+                                     WorkerScratch& scratch)
+        {
+            (void)cell_center;
+            if (plane_verts.size() < 3) return;
+
+            PointType centroid(0, 0, 0);
+            for (LocalId v:plane_verts)
+                centroid = centroid + fresh.vert.get_by_id(v).pos;
+            centroid = centroid / static_cast<InternalFloatType>(plane_verts.size());
+
+            PointType nrm = plane.normal * (-plane_sign);
+            const InternalFloatType nl = nrm.r();
+            if (nl > 1e-12) nrm = nrm / nl;
+
+            PointType up(0, 0, 1);
+            if (std::abs(nrm[2]) > InternalFloatType(0.9)) up = PointType(1, 0, 0);
+            PointType ex = PointType::Vector(up, nrm);
+            const InternalFloatType exl = ex.r();
+            if (exl > 1e-12) ex = ex / exl;
+            const PointType ey = PointType::Vector(nrm, ex);
+
+            std::sort(plane_verts.begin(), plane_verts.end(),
+                      [&](LocalId a, LocalId b) {
+                          const PointType da = fresh.vert.get_by_id(a).pos - centroid;
+                          const PointType db = fresh.vert.get_by_id(b).pos - centroid;
+                          const InternalFloatType aa = std::atan2(
+                              PointType::Scalar(da, ey), PointType::Scalar(da, ex));
+                          const InternalFloatType ab = std::atan2(
+                              PointType::Scalar(db, ey), PointType::Scalar(db, ex));
+                          return aa < ab;
+                      });
+
+            add_face_cycle(fresh, other_cell, other_shift,
+                           plane_verts, scratch.he_ids);
+        }
+
+        static void add_cut_face_from_open_edges(PolyhedronData& topo,AtomId neighbor,ShiftCode shift,
+                                                 WorkerScratch& scratch) {
+            auto& outgoing=scratch.vmap;
+            outgoing.assign(topo.vert.size(),INVALID_LOCAL_ID);
+            LocalId first=INVALID_LOCAL_ID;
+            size_t count=0;
+            for(size_t i=0;i<topo.edge.size();++i) {
+                const auto& edge=topo.edge.data()[i];
+                if(edge.twin_edge_id!=INVALID_LOCAL_ID)continue;
+                const auto end=topo.edge.get_by_id(edge.next_edge_id).origin_vertex_id;
+                auto& slot=outgoing[topo.vert.index_of(end)];
+                if(slot!=INVALID_LOCAL_ID)throw std::runtime_error("Voronoi: nonmanifold cutting contour");
+                slot=edge.origin_vertex_id;
+                first=end;
+                ++count;
+            }
+            if(!count)return;
+            auto& cycle=scratch.new_cycle;
+            cycle.clear();
+            auto current=first;
+            do {
+                if(current==INVALID_LOCAL_ID||cycle.size()>=count)
+                    throw std::runtime_error("Voronoi: open cutting contour");
+                cycle.push_back(current);
+                current=outgoing[topo.vert.index_of(current)];
+            }while(current!=first);
+            if(cycle.size()!=count||count<3)
+                throw std::runtime_error("Voronoi: invalid cutting contour cycle");
+            add_face_cycle(topo,neighbor,shift,cycle,scratch.he_ids);
+        }
+
+        void seed_box(VoronoiCell& cell, InternalFloatType half_size,
+                      WorkerScratch& scratch) const
+        {
+            const PointType c = cell.meta.center;
+            const InternalFloatType h = half_size;
+
+            const PointType pts[8] = {
+                c + PointType(-h, -h, -h),
+                c + PointType(+h, -h, -h),
+                c + PointType(+h, +h, -h),
+                c + PointType(-h, +h, -h),
+                c + PointType(-h, -h, +h),
+                c + PointType(+h, -h, +h),
+                c + PointType(+h, +h, +h),
+                c + PointType(-h, +h, +h)
+            };
+            LocalId vids[8];
+            for (int i = 0; i < 8; ++i)
+                vids[i] = cell.topo.add_vertex(pts[i], c);
+
+            static constexpr int face_verts[6][4] = {
+                {1, 5, 6, 2}, {0, 3, 7, 4}, {2, 6, 7, 3},
+                {0, 4, 5, 1}, {4, 7, 6, 5}, {0, 1, 2, 3}
+            };
+            static constexpr uint8_t face_shifts[6] = {14, 12, 16, 10, 22, 4};
+
+            std::pmr::vector<LocalId> cycle(4,cell.topo.vert.resource());
+            for (int f = 0; f < 6; ++f) {
+                cycle[0] = vids[face_verts[f][0]];
+                // Seed faces and newly cut faces must share outward winding;
+                // otherwise opposite half-edges cannot be paired.
+                cycle[1] = vids[face_verts[f][3]];
+                cycle[2] = vids[face_verts[f][2]];
+                cycle[3] = vids[face_verts[f][1]];
+                const auto face=add_face_cycle(cell.topo, /*other_cell*/ 0,
+                               ShiftCode(face_shifts[f]), cycle, scratch.he_ids);
+                cell.topo.face.get_by_id(face)._pad=1; // Unclipped seed boundary.
+            }
+            rebuild_twins(cell.topo, scratch);
+        }
+
+        InternalFloatType max_vertex_dist_sq(const VoronoiCell& cell) const {
+            const Vertex* vd = cell.topo.vert.data();
+            const size_t  nv = cell.topo.vert.size();
+            float best = 0;
+            for (size_t i = 0; i < nv; ++i) best=std::max(best,vd[i].dist_sq);
+            // One upward float ULP bounds the double value before its float
+            // conversion, preserving the cheap cached-radius scan.
+            const auto upper=std::nextafter(best,std::numeric_limits<float>::infinity());
+            const auto radius=std::sqrt(static_cast<InternalFloatType>(upper));
+            const auto safe=radius+InternalFloatType(1e-8)*std::max(InternalFloatType(1),radius);
+            return safe*safe;
+        }
+
+        static LocalId add_face_cycle(PolyhedronData& topo,
+                                      AtomId other_cell,
+                                      ShiftCode shift,
+                                      const std::pmr::vector<LocalId>& verts,
+                                      std::pmr::vector<LocalId>& he_ids_scratch)
+        {
+            const size_t n = verts.size();
+            assert(n >= 3);
+
+            he_ids_scratch.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                he_ids_scratch[i] = topo.add_halfedge(verts[i], 0, 0, INVALID_LOCAL_ID);
+
+            for (size_t i = 0; i < n; ++i)
+                topo.edge.get_by_id(he_ids_scratch[i]).next_edge_id =
+                he_ids_scratch[(i + 1) % n];
+
+            const LocalId face_id = topo.add_face(he_ids_scratch[0], other_cell, shift);
+            for (LocalId h:he_ids_scratch)
+                topo.edge.get_by_id(h).polygon_id = face_id;
+
+            return face_id;
+        }
+
+        static void rebuild_twins(PolyhedronData& topo, WorkerScratch& scratch) {
+            const size_t ne = topo.edge.size();
+            if (ne == 0) return;
+
+            auto& ep_a = scratch.twin_a;
+            auto& ep_b = scratch.twin_b;
+            ep_a.resize(ne);
+            ep_b.resize(ne);
+
+            for (size_t i = 0; i < ne; ++i) {
+                const HalfEdge& h = topo.edge.data()[i];
+                ep_a[i] = h.origin_vertex_id;
+                ep_b[i] = topo.edge.get_by_id(h.next_edge_id).origin_vertex_id;
+            }
+            for (size_t i = 0; i < ne; ++i)
+                topo.edge.data()[i].twin_edge_id = INVALID_LOCAL_ID;
+
+            for (size_t i = 0; i < ne; ++i) {
+                HalfEdge& hi = topo.edge.data()[i];
+                if (hi.twin_edge_id != INVALID_LOCAL_ID) continue;
+
+                const LocalId a = ep_a[i];
+                const LocalId b = ep_b[i];
+
+                for (size_t j = i + 1; j < ne; ++j) {
+                    if (ep_a[j] != b || ep_b[j] != a) continue;
+                    HalfEdge& hj = topo.edge.data()[j];
+                    if (hj.twin_edge_id != INVALID_LOCAL_ID) continue;
+
+                    hi.twin_edge_id = topo.edge.get_id(static_cast<LocalIdx>(j));
+                    hj.twin_edge_id = topo.edge.get_id(static_cast<LocalIdx>(i));
+                    break;
+                }
+            }
+        }
+    };
+
+    // ============================================================================
+    //  VoronoiFused
+    // ============================================================================
+    class VoronoiFused {
+    public:
+        struct EdgeFused {
+            uint32_t v0 = 0;
+            uint32_t v1 = 0;
+        };
+        struct PolygonFused {
+            uint32_t          vert_offset;
+            uint16_t          vert_count;
+            uint32_t          edge_offset;
+            uint16_t          edge_count;
+            AtomId            owner_atom = INVALID_ATOM_ID;
+            AtomId            other_atom = INVALID_ATOM_ID;
+            ShiftCode         other_shift;
+            InternalFloatType area = 0;
+            InternalFloatType solid_angle = 0;
+            bool              external_boundary = false;
+        };
+        struct PolyhedronFused {
+            PointType         center;
+            InternalFloatType volume = 0;
+            uint32_t vert_offset; uint16_t vert_count;
+            uint32_t edge_offset; uint16_t edge_count;
+            uint32_t poly_offset; uint16_t poly_count;
+        };
+
+        std::vector<PointType>       vertices;
+        std::vector<EdgeFused>       edges;
+        std::vector<PolygonFused>    polygons;
+        std::vector<PolyhedronFused> polyhedra;
+
+        std::vector<uint32_t> poly_verts;
+        std::vector<uint32_t> poly_edges;
+        std::vector<uint32_t> ph_verts;
+        std::vector<uint32_t> ph_edges;
+        std::vector<uint32_t> ph_polys;
+
+        struct ValidationReport {
+            size_t cells = 0;
+            size_t active_cells = 0;
+            size_t face_records = 0;
+            size_t physical_faces = 0;
+            size_t twin_pairs = 0;
+            size_t self_faces = 0;
+            size_t vertex_count_bad = 0;
+            size_t vertex_set_bad = 0;
+            size_t atom_pair_bad = 0;
+            size_t shift_bad = 0;
+            size_t twin_missing = 0;
+            std::vector<std::string> messages;
+
+            bool ok() const noexcept {
+                return vertex_count_bad == 0 && vertex_set_bad == 0 &&
+                    atom_pair_bad == 0 && shift_bad == 0 && twin_missing == 0;
+            }
+        };
+        ValidationReport report;
+
+        static VoronoiFused build(const VoronoiContext& ctx);
+
+    private:
+        struct FaceRec {
+            AtomId   a, b;
+            uint8_t  s;
+            AtomId   src_cell;
+            LocalIdx src_local;
+            uint8_t placement=0; // Distinct Cartesian image for a periodic face.
+        };
+        struct MergedVert {
+            PointType pos_cart;
+            PointType pos_frac;
+            uint32_t  gid;
+        };
+
+        static void merge_vertices(
+            const VoronoiContext& ctx, const MatrixType& CtoF,
+            std::vector<PointType>& out_vertices,
+            std::vector<std::vector<uint32_t>>& cell_vert_gid);
+
+        static void merge_edges(
+            const VoronoiContext& ctx,
+            const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+            std::vector<EdgeFused>& out_edges,
+            std::vector<std::vector<uint32_t>>& cell_edge_gid);
+
+        static void merge_faces(
+            const VoronoiContext& ctx, const MatrixType& CtoF,
+            const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+            const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+            VoronoiFused& out,
+            std::vector<std::vector<uint32_t>>& cell_face_gid);
+
+        static std::vector<FaceRec> collect_face_records(
+            const VoronoiContext& ctx,
+            std::vector<std::vector<uint32_t>>& cell_face_gid);
+
+        static size_t find_group_end(const std::vector<FaceRec>& recs, size_t i);
+
+        static void emit_face_group(
+            const VoronoiContext& ctx, const MatrixType& CtoF,
+            const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+            const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+            VoronoiFused& out,
+            std::vector<std::vector<uint32_t>>& cell_face_gid,
+            const std::vector<FaceRec>& recs,
+            size_t i, size_t j);
+
+        static void merge_group_vertices(
+            const VoronoiContext& ctx, const MatrixType& CtoF,
+            const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+            const std::vector<PointType>& global_vertices,
+            const std::vector<FaceRec>& recs, size_t i, size_t j,
+            std::vector<MergedVert>& merged,
+            size_t& min_single_count, size_t& max_single_count);
+
+        static void order_by_polar_angle(std::vector<MergedVert>& merged);
+
+        static void emit_polygon_edges(
+            const VoronoiContext& ctx,
+            const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+            const std::vector<FaceRec>& recs, size_t i, size_t j,
+            PolygonFused& pg, std::vector<uint32_t>& poly_edges);
+
+        static void emit_polygon_metadata(
+            const VoronoiContext& ctx, const std::vector<FaceRec>& recs,
+            size_t i, PolygonFused& pg);
+
+        static InternalFloatType compute_face_area(const std::vector<MergedVert>& merged);
+        static InternalFloatType compute_face_solid_angle(
+            const std::vector<MergedVert>& merged, const PointType& origin);
+
+        static void validate_face_group(
+            const VoronoiContext& ctx,
+            const std::vector<FaceRec>& recs, size_t i, size_t j,
+            const std::vector<MergedVert>& merged,
+            size_t min_single_count, size_t max_single_count,
+            uint32_t gp, VoronoiFused& out);
+
+        static void assemble_polyhedra(
+            const VoronoiContext& ctx,
+            const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+            const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+            const std::vector<std::vector<uint32_t>>& cell_face_gid,
+            VoronoiFused& out);
+
+        static void compute_volumes(VoronoiFused& out);
+
+        static inline bool same_frac_pbc(const PointType& a, const PointType& b,
+                                         InternalFloatType eps) noexcept {
+            for (int k = 0; k < 3; ++k) {
+                InternalFloatType d = std::abs(a[k] - b[k]);
+                d -= std::floor(d);
+                d = std::min(d, InternalFloatType(1) - d);
+                if (d > eps) return false;
+            }
+            return true;
+        }
+    };
+
+    // ===========================================================================
+    //  VoronoiFused — implementation
+    // ===========================================================================
+
+    inline VoronoiFused VoronoiFused::build(const VoronoiContext& ctx) {
+        VoronoiFused out;
+        const size_t n_cells = ctx.n_cells();
+        out.report.cells = n_cells;
+        for (const auto& c : ctx.cells) if (c.active) ++out.report.active_cells;
+
+        const MatrixType& CtoF = ctx.grid.cart_to_frac();
+
+        std::vector<std::vector<uint32_t>> cell_vert_gid;
+        std::vector<std::vector<uint32_t>> cell_edge_gid;
+        std::vector<std::vector<uint32_t>> cell_face_gid;
+
+        merge_vertices(ctx, CtoF, out.vertices, cell_vert_gid);
+        merge_edges(ctx, cell_vert_gid, out.edges, cell_edge_gid);
+        merge_faces(ctx, CtoF, cell_vert_gid, cell_edge_gid, out, cell_face_gid);
+        assemble_polyhedra(ctx, cell_vert_gid, cell_edge_gid, cell_face_gid, out);
+        compute_volumes(out);
+
+        return out;
+    }
+
+    inline void VoronoiFused::merge_vertices(
+        const VoronoiContext& ctx, const MatrixType& CtoF,
+        std::vector<PointType>& out_vertices,
+        std::vector<std::vector<uint32_t>>& cell_vert_gid)
+    {
+        (void)CtoF;
+        // Fused stores Cartesian points without image shifts. Distinct images
+        // must remain distinct, or a one-atom cell collapses to a single point.
+        constexpr double eps=1e-8;
+        struct Entry {AtomId cell; LocalIdx local; PointType point; double key;};
+        std::vector<Entry> entries;
+        cell_vert_gid.assign(ctx.n_cells(),{});
+        for (AtomId i=0;i<ctx.n_cells();++i) {
+            const auto& c=ctx.cells[i];
+            if (!c.active) continue;
+            cell_vert_gid[i].resize(c.topo.vert.size());
+            for (size_t j=0;j<c.topo.vert.size();++j) {
+                const auto point=c.topo.vert.data()[j].pos;
+                entries.push_back({i,static_cast<LocalIdx>(j),point,point[0]+point[1]+point[2]});
+            }
+        }
+        std::sort(entries.begin(),entries.end(),[](const Entry& a,const Entry& b){return a.key<b.key;});
+        constexpr auto invalid=std::numeric_limits<uint32_t>::max();
+        std::vector<uint32_t> assigned(entries.size(),invalid);
+        for (size_t i=0;i<entries.size();++i) {
+            if (assigned[i]!=invalid) continue;
+            const auto id=static_cast<uint32_t>(out_vertices.size());
+            out_vertices.push_back(entries[i].point); assigned[i]=id;
+            for (size_t j=i+1;j<entries.size() && entries[j].key-entries[i].key<=3*eps;++j) {
+                if (assigned[j]!=invalid) continue;
+                const auto delta=entries[j].point-entries[i].point;
+                if (std::abs(delta[0])<eps && std::abs(delta[1])<eps && std::abs(delta[2])<eps)
+                    assigned[j]=id;
+            }
+        }
+        for (size_t i=0;i<entries.size();++i)
+            cell_vert_gid[entries[i].cell][entries[i].local]=assigned[i];
+    }
+
+    inline void VoronoiFused::merge_edges(
+        const VoronoiContext& ctx,
+        const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+        std::vector<EdgeFused>& out_edges,
+        std::vector<std::vector<uint32_t>>& cell_edge_gid)
+    {
+        struct EEntry {
+            uint32_t v0, v1; AtomId cell; LocalIdx local;
+        };
+
+        const size_t n_cells = ctx.n_cells();
+        size_t total_e = 0;
+        for (const auto& c : ctx.cells) if (c.active) total_e += c.topo.edge.size();
+
+        std::vector<EEntry> e;
+        e.reserve(total_e);
+        cell_edge_gid.assign(n_cells, {});
+
+        for (AtomId ci = 0; ci < n_cells; ++ci) {
+            if (!ctx.cells[ci].active) continue;
+            const auto& topo = ctx.cells[ci].topo;
+            const HalfEdge* ed = topo.edge.data();
+            const size_t    ne = topo.edge.size();
+            cell_edge_gid[ci].assign(ne, std::numeric_limits<uint32_t>::max());
+
+            for (size_t li = 0; li < ne; ++li) {
+                const HalfEdge& he = ed[li];
+                const HalfEdge& nxt = topo.edge.get_by_id(he.next_edge_id);
+                const LocalIdx lv0 = topo.vert.index_of(he.origin_vertex_id);
+                const LocalIdx lv1 = topo.vert.index_of(nxt.origin_vertex_id);
+                const uint32_t gv0 = cell_vert_gid[ci][lv0];
+                const uint32_t gv1 = cell_vert_gid[ci][lv1];
+                e.push_back({std::min(gv0, gv1), std::max(gv0, gv1),
+                             ci, static_cast<LocalIdx>(li)});
+            }
+        }
+
+        std::sort(e.begin(), e.end(), [](const EEntry& a, const EEntry& b) {
+            if (a.v0 != b.v0) return a.v0 < b.v0;
+            return a.v1 < b.v1;
+                  });
+
+        for (size_t i = 0; i < e.size(); ) {
+            const uint32_t gid = static_cast<uint32_t>(out_edges.size());
+            out_edges.push_back(EdgeFused{e[i].v0, e[i].v1});
+            size_t j = i;
+            while (j < e.size() && e[j].v0 == e[i].v0 && e[j].v1 == e[i].v1) {
+                cell_edge_gid[e[j].cell][e[j].local] = gid;
+                ++j;
+            }
+            i = j;
+        }
+    }
+
+    inline void VoronoiFused::merge_faces(
+        const VoronoiContext& ctx, const MatrixType& CtoF,
+        const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+        const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+        VoronoiFused& out,
+        std::vector<std::vector<uint32_t>>& cell_face_gid)
+    {
+        std::vector<FaceRec> recs = collect_face_records(ctx, cell_face_gid);
+
+        std::sort(recs.begin(), recs.end(),
+                  [](const FaceRec& x, const FaceRec& y) {
+                      if (x.a != y.a) return x.a < y.a;
+                      if (x.b != y.b) return x.b < y.b;
+                      if (x.s!=y.s) return x.s<y.s;
+                      if (x.b==INVALID_ATOM_ID) return x.src_local<y.src_local;
+                      return x.placement<y.placement;
+                  });
+        out.report.face_records = recs.size();
+
+        size_t i = 0;
+        while (i < recs.size()) {
+            const size_t j = find_group_end(recs, i);
+            emit_face_group(ctx, CtoF, cell_vert_gid, cell_edge_gid,
+                            out, cell_face_gid, recs, i, j);
+            i = j;
+        }
+    }
+
+    inline std::vector<VoronoiFused::FaceRec> VoronoiFused::collect_face_records(
+        const VoronoiContext& ctx,
+        std::vector<std::vector<uint32_t>>& cell_face_gid)
+    {
+        const size_t n_cells = ctx.n_cells();
+        size_t total_f = 0;
+        for (const auto& c : ctx.cells) if (c.active) total_f += c.topo.face.size();
+
+        std::vector<FaceRec> recs;
+        recs.reserve(total_f);
+        cell_face_gid.assign(n_cells, {});
+
+        for (AtomId ci = 0; ci < n_cells; ++ci) {
+            if (!ctx.cells[ci].active) continue;
+            const auto& topo = ctx.cells[ci].topo;
+            const Polygon* fd = topo.face.data();
+            const size_t   nf = topo.face.size();
+            cell_face_gid[ci].assign(nf, std::numeric_limits<uint32_t>::max());
+
+            for (size_t li = 0; li < nf; ++li) {
+                if (fd[li]._pad & 1) {
+                    recs.push_back({ci, INVALID_ATOM_ID, 13, ci, static_cast<LocalIdx>(li), 0});
+                    continue;
+                }
+                const AtomId  oa = fd[li].other_cell;
+                const AtomId  ow = ci;
+                const uint8_t sc = fd[li].other_shift.get_code();
+
+                AtomId  ca, cb;
+                uint8_t cs;
+                if (ow <= oa) {
+                    ca = ow; cb = oa; cs = sc;
+                } else {
+                    ca = oa; cb = ow;
+                    cs = ShiftCode::inverse(static_cast<uint8_t>(sc));
+                }
+                recs.push_back({ca, cb, cs, ci, static_cast<LocalIdx>(li),
+                    static_cast<uint8_t>(sc!=13 && ow>oa)});
+            }
+        }
+        return recs;
+    }
+
+    inline size_t VoronoiFused::find_group_end(const std::vector<FaceRec>& recs, size_t i) {
+        size_t j = i + 1;
+        if (recs[i].b == INVALID_ATOM_ID) return j;
+        while (j < recs.size() &&
+               recs[j].a == recs[i].a &&
+               recs[j].b == recs[i].b &&
+               recs[j].s == recs[i].s && recs[j].placement == recs[i].placement) ++j;
+        return j;
+    }
+
+    inline void VoronoiFused::emit_face_group(
+        const VoronoiContext& ctx, const MatrixType& CtoF,
+        const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+        const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+        VoronoiFused& out,
+        std::vector<std::vector<uint32_t>>& cell_face_gid,
+        const std::vector<FaceRec>& recs,
+        size_t i, size_t j)
+    {
+        const size_t group_size = j - i;
+
+        std::vector<MergedVert> merged;
+        size_t min_single_count = 0, max_single_count = 0;
+
+        merge_group_vertices(ctx, CtoF, cell_vert_gid, out.vertices,
+                             recs, i, j, merged,
+                             min_single_count, max_single_count);
+
+        if (group_size > 2) {
+            out.report.vertex_set_bad += group_size - 2;
+            out.report.messages.emplace_back(
+                "duplicate records for face (" +
+                std::to_string(recs[i].a) + "," +
+                std::to_string(recs[i].b) + ",s=" +
+                std::to_string(recs[i].s) + ")");
+        }
+
+        if (merged.size() < 3) {
+            ++out.report.vertex_set_bad; return;
+        }
+
+        order_by_polar_angle(merged);
+
+        const uint32_t gp = static_cast<uint32_t>(out.polygons.size());
+        out.polygons.push_back(PolygonFused{});
+        PolygonFused& pg = out.polygons.back();
+
+        pg.vert_offset = static_cast<uint32_t>(out.poly_verts.size());
+        pg.vert_count = static_cast<uint16_t>(merged.size());
+        for (const auto& m : merged) out.poly_verts.push_back(m.gid);
+
+        emit_polygon_edges(ctx, cell_edge_gid, recs, i, j, pg, out.poly_edges);
+
+        emit_polygon_metadata(ctx, recs, i, pg);
+
+        pg.area = compute_face_area(merged);
+
+        pg.solid_angle = compute_face_solid_angle(
+            merged, ctx.cells[pg.owner_atom].meta.center);
+
+        for (size_t k = i; k < j; ++k)
+            cell_face_gid[recs[k].src_cell][recs[k].src_local] = gp;
+
+        if (pg.external_boundary) return;
+        validate_face_group(ctx, recs, i, j, merged,
+                            min_single_count, max_single_count, gp, out);
+
+        ++out.report.physical_faces;
+    }
+
+    inline void VoronoiFused::merge_group_vertices(
+        const VoronoiContext& ctx, const MatrixType& CtoF,
+        const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+        const std::vector<PointType>& global_vertices,
+        const std::vector<FaceRec>& recs, size_t i, size_t j,
+        std::vector<MergedVert>& merged,
+        size_t& min_single_count, size_t& max_single_count)
+    {
+        const InternalFloatType merge_eps = InternalFloatType(1e-8);
+
+        merged.clear();
+        max_single_count = 0;
+        min_single_count = std::numeric_limits<size_t>::max();
+
+        for (size_t k = i; k < j; ++k) {
+            const auto& topo = ctx.cells[recs[k].src_cell].topo;
+            const Polygon& poly = topo.face.data()[recs[k].src_local];
+
+            size_t cnt = 0;
+            LocalId cur = poly.first_edge_id;
+            do {
+                const HalfEdge& he = topo.edge.get_by_id(cur);
+                const LocalIdx  lv = topo.vert.index_of(he.origin_vertex_id);
+                const uint32_t  gid = cell_vert_gid[recs[k].src_cell][lv];
+
+                const PointType& pc = global_vertices[gid];
+                PointType pf = CtoF * pc;
+
+                bool dup = false;
+                for (const auto& m : merged) {
+                    if ((m.pos_cart-pc).rSq()<merge_eps*merge_eps) {
+                        dup = true; break;
+                    }
+                }
+                if (!dup) merged.push_back({pc, pf, gid});
+                ++cnt;
+                cur = he.next_edge_id;
+            } while (cur != poly.first_edge_id);
+
+            max_single_count = std::max(max_single_count, cnt);
+            min_single_count = std::min(min_single_count, cnt);
+        }
+    }
+
+    inline void VoronoiFused::order_by_polar_angle(std::vector<MergedVert>& merged) {
+        PointType centroid(0, 0, 0);
+        for (const auto& m : merged) centroid = centroid + m.pos_cart;
+        centroid = centroid / static_cast<InternalFloatType>(merged.size());
+
+        InternalFloatType nx = 0, ny = 0, nz = 0;
+        for (size_t k = 0; k < merged.size(); ++k) {
+            const PointType& a = merged[k].pos_cart;
+            const PointType& b = merged[(k + 1) % merged.size()].pos_cart;
+            nx += (a[1] - b[1]) * (a[2] + b[2]);
+            ny += (a[2] - b[2]) * (a[0] + b[0]);
+            nz += (a[0] - b[0]) * (a[1] + b[1]);
+        }
+        PointType nrm(nx, ny, nz);
+        const InternalFloatType nlen = nrm.r();
+        if (nlen > 1e-12) nrm = nrm / nlen;
+
+        PointType up(0, 0, 1);
+        if (std::abs(nrm[2]) > InternalFloatType(0.9)) up = PointType(1, 0, 0);
+        PointType ex = PointType::Vector(up, nrm);
+        const InternalFloatType exlen = ex.r();
+        if (exlen > 1e-12) ex = ex / exlen;
+        const PointType ey = PointType::Vector(nrm, ex);
+
+        std::sort(merged.begin(), merged.end(),
+                  [&](const MergedVert& A, const MergedVert& B) {
+                      const PointType da = A.pos_cart - centroid;
+                      const PointType db = B.pos_cart - centroid;
+                      const InternalFloatType aa = std::atan2(
+                          PointType::Scalar(da, ey), PointType::Scalar(da, ex));
+                      const InternalFloatType ab = std::atan2(
+                          PointType::Scalar(db, ey), PointType::Scalar(db, ex));
+                      return aa < ab;
+                  });
+    }
+
+    inline void VoronoiFused::emit_polygon_edges(
+        const VoronoiContext& ctx,
+        const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+        const std::vector<FaceRec>& recs, size_t i, size_t j,
+        PolygonFused& pg, std::vector<uint32_t>& poly_edges)
+    {
+        size_t best_k = i, best_cnt = 0;
+        for (size_t k = i; k < j; ++k) {
+            const auto& topo = ctx.cells[recs[k].src_cell].topo;
+            const Polygon& poly = topo.face.data()[recs[k].src_local];
+            size_t cnt = 0;
+            LocalId cur = poly.first_edge_id;
+            do {
+                ++cnt; cur = topo.edge.get_by_id(cur).next_edge_id;
+            } while (cur != poly.first_edge_id);
+            if (cnt > best_cnt) {
+                best_cnt = cnt; best_k = k;
+            }
+        }
+
+        const auto& src_topo = ctx.cells[recs[best_k].src_cell].topo;
+        const Polygon& src_poly = src_topo.face.data()[recs[best_k].src_local];
+
+        pg.edge_offset = static_cast<uint32_t>(poly_edges.size());
+        pg.edge_count = 0;
+
+        LocalId cur = src_poly.first_edge_id;
+        do {
+            const HalfEdge& he = src_topo.edge.get_by_id(cur);
+            const LocalIdx  le = src_topo.edge.index_of(cur);
+            poly_edges.push_back(cell_edge_gid[recs[best_k].src_cell][le]);
+            ++pg.edge_count;
+            cur = he.next_edge_id;
+        } while (cur != src_poly.first_edge_id);
+    }
+
+    inline void VoronoiFused::emit_polygon_metadata(
+        const VoronoiContext& ctx, const std::vector<FaceRec>& recs,
+        size_t i, PolygonFused& pg)
+    {
+        const auto& src_topo = ctx.cells[recs[i].src_cell].topo;
+        const Polygon& src_poly = src_topo.face.data()[recs[i].src_local];
+
+        AtomId    owner = recs[i].src_cell;
+        if (recs[i].b == INVALID_ATOM_ID) {
+            pg.owner_atom = owner;
+            pg.other_shift = ShiftCode(13);
+            pg.external_boundary = true;
+            return;
+        }
+        AtomId    other = src_poly.other_cell;
+        ShiftCode shift = src_poly.other_shift;
+
+        if (owner > other && shift.get_code()==13) {
+            std::swap(owner, other);
+            shift = ShiftCode::inverse(shift.get_code());
+        }
+        pg.owner_atom = owner;
+        pg.other_atom = other;
+        pg.other_shift = shift;
+    }
+
+    inline InternalFloatType VoronoiFused::compute_face_area(
+        const std::vector<MergedVert>& merged)
+    {
+        if (merged.size() < 3) return InternalFloatType(0);
+        InternalFloatType area = 0;
+        const PointType p0 = merged[0].pos_cart;
+        PointType v1 = merged[1].pos_cart - p0;
+        for (size_t k = 2; k < merged.size(); ++k) {
+            const PointType v2 = merged[k].pos_cart - p0;
+            area += MathEngine::triangle_area(v1, v2);
+            v1 = v2;
+        }
+        return area;
+    }
+
+    inline InternalFloatType VoronoiFused::compute_face_solid_angle(
+        const std::vector<MergedVert>& merged, const PointType& origin)
+    {
+        if (merged.size() < 3) return InternalFloatType(0);
+        const PointType v0 = merged[0].pos_cart - origin;
+        const InternalFloatType r0 = v0.r();
+        PointType         v_prev = merged[1].pos_cart - origin;
+        InternalFloatType r_prev = v_prev.r();
+        InternalFloatType dot0_prev = PointType::Scalar(v0, v_prev);
+
+        InternalFloatType solid = 0;
+        for (size_t k = 2; k < merged.size(); ++k) {
+            const PointType v_curr = merged[k].pos_cart - origin;
+            const InternalFloatType r_curr = v_curr.r();
+            const InternalFloatType dot0_curr = PointType::Scalar(v0, v_curr);
+            const InternalFloatType cross = std::abs(
+                PointType::Scalar(v0, PointType::Vector(v_prev, v_curr)));
+            const InternalFloatType denom =
+                r0 * r_prev * r_curr +
+                dot0_prev * r_curr +
+                dot0_curr * r_prev +
+                PointType::Scalar(v_prev, v_curr) * r0;
+            if (cross > MathEngine::EPS) solid += std::atan2(cross, denom);
+            v_prev = v_curr; r_prev = r_curr; dot0_prev = dot0_curr;
+        }
+        return solid * InternalFloatType(2);
+    }
+
+    inline void VoronoiFused::validate_face_group(
+        const VoronoiContext& ctx,
+        const std::vector<FaceRec>& recs, size_t i, size_t j,
+        const std::vector<MergedVert>& merged,
+        size_t min_single_count, size_t max_single_count,
+        uint32_t gp, VoronoiFused& out)
+    {
+        const size_t group_size = j - i;
+
+        if (group_size > 1 && max_single_count != min_single_count) {
+            ++out.report.vertex_count_bad;
+            out.report.messages.emplace_back(
+                "vertex count drift on face (" +
+                std::to_string(recs[i].a) + "," +
+                std::to_string(recs[i].b) + ",s=" +
+                std::to_string(recs[i].s) + "): records [" +
+                std::to_string(min_single_count) + ".." +
+                std::to_string(max_single_count) + "], merged " +
+                std::to_string(merged.size()));
+        }
+
+        if (group_size == 1) {
+            const auto& src_topo = ctx.cells[recs[i].src_cell].topo;
+            const Polygon& src_poly = src_topo.face.data()[recs[i].src_local];
+            const AtomId   other = src_poly.other_cell;
+
+            if (other == recs[i].src_cell && src_poly.other_shift.get_code() != 13) {
+                ++out.report.self_faces;
+            } else if (other < ctx.n_cells() && ctx.cells[other].active) {
+                bool periodic_twin=false;
+                if (src_poly.other_shift.get_code()!=13) {
+                    const auto& other_topo=ctx.cells[other].topo;
+                    for (size_t f=0;f<other_topo.face.size();++f) {
+                        const auto& candidate=other_topo.face.data()[f];
+                        if (candidate.other_cell==recs[i].src_cell && candidate.other_shift.get_code()==
+                            ShiftCode::inverse(src_poly.other_shift.get_code())) {periodic_twin=true;break;}
+                    }
+                }
+                if (!periodic_twin) ++out.report.twin_missing;
+            }
+            return;
+        }
+
+        if (group_size == 2) {
+            ++out.report.twin_pairs;
+
+            const auto& A = recs[i];
+            const auto& B = recs[i + 1];
+
+            const bool atom_ok =
+                A.src_cell != B.src_cell &&
+                ctx.cells[A.src_cell].topo.face.data()[A.src_local].other_cell == B.src_cell &&
+                ctx.cells[B.src_cell].topo.face.data()[B.src_local].other_cell == A.src_cell;
+            if (!atom_ok) {
+                ++out.report.atom_pair_bad;
+                out.report.messages.emplace_back(
+                    "atom pair mismatch on face " + std::to_string(gp));
+            }
+
+            const uint8_t inv_a = geometry::ShiftCode::inverse(
+                ctx.cells[A.src_cell].topo.face.data()[A.src_local]
+                .other_shift.get_code());
+            const uint8_t sb = ctx.cells[B.src_cell].topo.face.data()[B.src_local]
+                .other_shift.get_code();
+            if (sb != inv_a) {
+                ++out.report.shift_bad;
+                out.report.messages.emplace_back(
+                    "shift mismatch on face " + std::to_string(gp));
+            }
+        }
+    }
+
+    inline void VoronoiFused::assemble_polyhedra(
+        const VoronoiContext& ctx,
+        const std::vector<std::vector<uint32_t>>& cell_vert_gid,
+        const std::vector<std::vector<uint32_t>>& cell_edge_gid,
+        const std::vector<std::vector<uint32_t>>& cell_face_gid,
+        VoronoiFused& out)
+    {
+        const size_t n_cells = ctx.n_cells();
+        out.polyhedra.resize(n_cells);
+
+        size_t tot_v = 0, tot_e = 0, tot_p = 0;
+        for (AtomId ci = 0; ci < n_cells; ++ci) {
+            if (!ctx.cells[ci].active) continue;
+            tot_v += ctx.cells[ci].topo.vert.size();
+            tot_e += ctx.cells[ci].topo.edge.size();
+            tot_p += ctx.cells[ci].topo.face.size();
+        }
+        out.ph_verts.reserve(tot_v);
+        out.ph_edges.reserve(tot_e);
+        out.ph_polys.reserve(tot_p);
+
+        for (AtomId ci = 0; ci < n_cells; ++ci) {
+            const auto& src = ctx.cells[ci];
+            auto& dst = out.polyhedra[ci];
+            dst.center = src.meta.center;
+
+            dst.vert_offset = static_cast<uint32_t>(out.ph_verts.size());
+            dst.vert_count = static_cast<uint16_t>(src.topo.vert.size());
+            if (src.active)
+                for (size_t li = 0; li < src.topo.vert.size(); ++li)
+                    out.ph_verts.push_back(cell_vert_gid[ci][li]);
+
+            dst.edge_offset = static_cast<uint32_t>(out.ph_edges.size());
+            dst.edge_count = static_cast<uint16_t>(src.topo.edge.size());
+            if (src.active)
+                for (size_t li = 0; li < src.topo.edge.size(); ++li)
+                    out.ph_edges.push_back(cell_edge_gid[ci][li]);
+
+            dst.poly_offset = static_cast<uint32_t>(out.ph_polys.size());
+            dst.poly_count = 0;
+            if (src.active)
+                for (size_t li = 0; li < src.topo.face.size(); ++li) {
+                    const auto polygon=cell_face_gid[ci][li];
+                    if (polygon==std::numeric_limits<uint32_t>::max()) continue;
+                    out.ph_polys.push_back(polygon);
+                    ++dst.poly_count;
+                }
+        }
+    }
+
+    inline void VoronoiFused::compute_volumes(VoronoiFused& out) {
+        for (auto& ph : out.polyhedra) {
+            InternalFloatType vol = 0;
+            for (uint16_t k = 0; k < ph.poly_count; ++k) {
+                const uint32_t pid = out.ph_polys[ph.poly_offset + k];
+                const PolygonFused& poly = out.polygons[pid];
+                if (poly.vert_count < 3 || poly.area<=MathEngine::EPS) continue;
+                const PointType& p0 = out.vertices[out.poly_verts[poly.vert_offset + 0]];
+                PointType normal{};
+                for (size_t j=1;j+1<poly.vert_count;++j) {
+                    const auto p1=out.vertices[out.poly_verts[poly.vert_offset+j]];
+                    const auto p2=out.vertices[out.poly_verts[poly.vert_offset+j+1]];
+                    normal=PointType::Vector(p1-p0,p2-p0);
+                    if (normal.rSq()>MathEngine::EPS*MathEngine::EPS) break;
+                }
+                if (normal.rSq()<=MathEngine::EPS*MathEngine::EPS) continue;
+                const InternalFloatType h = std::abs(PointType::Scalar(normal,ph.center-p0))/normal.r();
+                vol += poly.area * h;
+            }
+            ph.volume = vol / InternalFloatType(3);
+        }
+    }
+
+    inline VoronoiFused VoronoiPipeline::fuse() const {
+        if (build_failed_) throw std::logic_error("Voronoi: cannot fuse failed build");
+        return VoronoiFused::build(context);
+    }
+
+
+} // namespace cpplib::voronoi
