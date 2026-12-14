@@ -65,6 +65,9 @@ class Polyhedron:
             volume += p1.volume
             for p in p1.polygons:
                 area += p.area
+                if len(p.atoms) == 1:
+                    polygons.append(p)
+                    continue
                 symops = [tuple([tuple([round(v, 5) for v in x]) for x in s]) for s in p.symops]
                 poly1 = frozenset([(p.atoms[0], symops[0]), (p.atoms[1], symops[1])])
                 for poly2 in poly:
@@ -99,7 +102,7 @@ class Polyhedron:
             parea = 0
             polyhi = polyh
             polyh = polyhedra[polyh]
-            polyh_atom = d['voronoi_cells']['polygons'][polyh['polygons'][0]]['atoms'][0] if d['voronoi_cells']['polygons'][polyh['polygons'][0]]['atoms'][0] in d['voronoi_cells']['polygons'][polyh['polygons'][1]]['atoms'] else d['voronoi_cells']['polygons'][polyh['polygons'][0]]['atoms'][1]
+            polyh_atom = polyhi
             p_list = []
             e_list = []
             pol_list = []
@@ -123,17 +126,16 @@ class Polyhedron:
                     vert = [points[pi] for pi in d['voronoi_cells']['polygons'][pi]['vertices']]
                     edg = [edges[ei] for ei in d['voronoi_cells']['polygons'][pi]['edges']]
                     at = d['voronoi_cells']['polygons'][pi]['atoms']
-                    pa = at.index(polyh_atom) - 1
-                    tr = [np.array(d['unit_cell'][at[0]]['shift']), np.array(d['unit_cell'][at[1]]['shift'])]
-                    tr_a = np.array(d['voronoi_cells']['polygons'][pi]['shift'])
-                    symmref = [d['unit_cell'][at[0]]['symmref'], d['unit_cell'][at[1]]['symmref']]
-                    at = [atoms[d['unit_cell'][at[0]]['index']], atoms[d['unit_cell'][at[1]]['index']]]
-                    symops = [at[0].symCodeMat(symmref[0]), at[0].symCodeMat(symmref[1])]
-                    symops[0][:-1, 3] += tr[0]
-                    symops[1][:-1, 3] += tr[1]
-                    symops[pa][:-1, 3] += tr_a
+                    sites = [d['unit_cell'][index] for index in at if index is not None]
+                    polygon_atoms = [atoms[site['index']] for site in sites]
+                    symops = [atom.symCodeMat(site['symmref']) for atom, site in zip(polygon_atoms, sites)]
+                    for op, site in zip(symops, sites):
+                        op[:-1, 3] += np.array(site['shift'])
+                    if len(sites) == 2:
+                        pa = at.index(polyh_atom) - 1
+                        symops[pa][:-1, 3] += np.array(d['voronoi_cells']['polygons'][pi]['shift'])
                     solid_angle = d['voronoi_cells']['polygons'][pi]['solid_angle']
-                    p = Polygon(edg, at, symops, vert, area, solid_angle)
+                    p = Polygon(edg, polygon_atoms, symops, vert, area, solid_angle)
                     polygons[pi] = p
                 parea += p.area
                 pol_list.append(p)
@@ -173,7 +175,7 @@ class Polyhedron:
     def copyTo(self, symop):
         points = {p: p.copyTo(symop) for p in self.points}
         edges = {e: Edge([points[e.points[0]], points[e.points[1]]]) for e in self.edges}
-        polygons = [Polygon([edges[e] for e in p.edges], p.atoms, [symop @ p.symops[0], symop @ p.symops[1]], [points[point] for point in p.points], p.area, p.solid_angle) for p in self.polygons]
+        polygons = [Polygon([edges[e] for e in p.edges], p.atoms, [symop @ op for op in p.symops], [points[point] for point in p.points], p.area, p.solid_angle) for p in self.polygons]
         new_center = np.array((np.append(self.center, 1.0) @ symop.T)[:-1])
         new_symop = symop @ self.symop
 
@@ -197,10 +199,11 @@ class Polygon:
         if not self.llist or new:
             from ... import point_class
             points = [x.createPoint() for x in self.points]
+            name = '-'.join(atom.name for atom in self.atoms) if len(self.atoms) == 2 else 'Cutoff boundary'
             if parent:
-                self.llist = point_class.PointsList(parent, rad=parent, color=parent, name=f'{self.atoms[0].name}-{self.atoms[1].name}', area=self.area)
+                self.llist = point_class.PointsList(parent, rad=parent, color=parent, name=name, area=self.area)
             else:
-                self.llist = point_class.PointsList(parent, rad=0.01, color=[0, 1, 0, 0.5], name=f'{self.atoms[0].name}-{self.atoms[1].name}', area=self.area, solid_angle=self.solid_angle)
+                self.llist = point_class.PointsList(parent, rad=0.01, color=[0, 1, 0, 0.5], name=name, area=self.area, solid_angle=self.solid_angle)
             self.llist.addProperty('area', self.area)
             self.llist.addProperty('solid_angle', self.solid_angle)
             a = point_class.Point(self.llist, coord=points[0].coord, rad=self.llist, color=self.llist, name=f'{points[0].name}')
@@ -332,7 +335,8 @@ def execute():
             for pol in p.polygons:
                 s += pol.solid_angle
             for pol in p.polygons:
-                out.write(f'{pol.atoms[0].name}({symFromMat(pol.symops[0])});{pol.atoms[1].name}({symFromMat(pol.symops[1])});{pol.area};{pol.solid_angle};{pol.solid_angle/s}\n')
+                second = f'{pol.atoms[1].name}({symFromMat(pol.symops[1])})' if len(pol.atoms) == 2 else ''
+                out.write(f'{pol.atoms[0].name}({symFromMat(pol.symops[0])});{second};{pol.area};{pol.solid_angle};{pol.solid_angle/s}\n')
         out.close()
 
     def saveObj(sum_p, p_list):
@@ -354,7 +358,7 @@ def execute():
                 z += 1
                 v.append(fracToDec(*vert.cell, [vert.coord])[0])
                 verts.append(v[-1])
-            ac = p.atoms[0].coord if p.atoms[0] in atoms else p.atoms[1].coords
+            ac = p.atoms[0].coord if p.atoms[0] in atoms else p.atoms[1].coord
             n = np.cross(verts[1]-verts[0], verts[-1]-verts[0])
             n = n/np.linalg.norm(n)
             s = np.sign(np.dot(n, verts[0] - ac))
