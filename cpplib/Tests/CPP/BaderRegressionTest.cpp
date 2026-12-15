@@ -95,11 +95,11 @@ TEST(BaderRegressionTest, FindCPWorkersPreserveCandidateAndPathOrder) {
     initial.insert(initial.begin()+10,CriticalPoint(CriticalPoint::TYPE::B,{0,3,0}));
     initial.push_back(initial.front()); // Equal coordinates before deduplication.
     auto expected=initial;
-    // Reference the original single-threaded loop, including stable compaction.
+    // Reference the single-threaded loop with the same radius policy and stable compaction.
     size_t write=0;
     for(size_t i=0;i<expected.size();++i) {
         auto& cp=expected[i];
-        cp.UpdateVal(CriticalPoint::CalculateEDinPoint(cp.pos_,fixture.grid,fixture.splines));
+        cp.UpdateVal(CriticalPoint::CalculateEDinPoint<true>(cp.pos_,fixture.grid,fixture.splines));
         if(!BaderOperator::OptimizePoint(cp,fixture.grid,fixture.splines,1e-12)) continue;
         if(write!=i) expected[write]=std::move(cp);
         ++write;
@@ -156,4 +156,71 @@ TEST(BaderRegressionTest, FindCPWorkersHandleEmptySmallAndRejectedBatches) {
     BaderOperator::OptimizeCriticalPoints(rejected,fixture.grid,fixture.splines,1e-12,&pool);
     EXPECT_TRUE(rejected.empty());
     EXPECT_TRUE(BaderOperator::CalculateBondPaths<.02>(rejected,fixture.grid,fixture.splines,&pool).empty());
+}
+
+TEST(BaderRegressionTest, FindCPFastFieldMatchesRobustRadiusAtSplineBoundaries) {
+    std::vector<RadialSpline> splines;
+    splines.emplace_back(1, 2, 4, std::vector<double>{3, 2, 1, .3, 0});
+    PointsSoA<double> grid;
+    grid.cartesians = {-3, -3, -3, 3, 3, 3};
+    grid.addPoint({0, 0, 0}, 0, 0);
+    grid.calculateSpatialIndexes(3);
+    const auto compare = [&](const CriticalPoint::PointType& p) {
+        const auto expected = CriticalPoint::CalculateEDinPoint(p, grid, splines);
+        const auto actual = CriticalPoint::CalculateEDinPoint<true>(p, grid, splines);
+        const auto close = [](double a, double b) {
+            EXPECT_LE(std::abs(a-b), 1e-10 * std::abs(a));
+        };
+        close(expected.val, actual.val);
+        for (size_t j = 0; j < 3; ++j) close(expected.grad[j], actual.grad[j]);
+        for (size_t j = 0; j < 9; ++j) close(expected.hess[j], actual.hess[j]);
+    };
+    for (double knot : splines[0].spline.knots()) {
+        compare({std::nextafter(knot, 0.), 0, 0});
+        compare({knot, 0, 0});
+        compare({std::nextafter(knot, 3.), 0, 0});
+    }
+    compare({1.1, .4, .2});
+    splines[0].spline.create({0, 1, 2}, {2, 1, 0});
+    compare({1e-200, 0, 0});
+    EXPECT_NE(CriticalPoint::CalculateEDinPoint<true>({1e-200, 0, 0}, grid, splines).grad[0], 0);
+    const geometry::Cell<double> cell(2.7, 3.4, 4.1, 65, 77, 50);
+    grid = {};
+    grid.initializeWithPeriodicImages({{.08, .3, .2}, {.93, .38, .1}},
+        std::vector<uint32_t>{0, 0}, cell.fracToCart(), cell.cartToFrac(), 2);
+    for (double x : {0., 1e-10, 1. - 1e-10, 1.})
+        compare(cell.fracToCart() * CriticalPoint::PointType{x, .31, .19});
+}
+
+TEST(BaderRegressionTest, FindCPGradientPathsMatchFullFieldTracing) {
+    FindCPFixture fixture;
+    auto points = fixture.seeds(1);
+    BaderOperator::OptimizeCriticalPoints(points, fixture.grid, fixture.splines, 1e-12);
+    ASSERT_EQ(points.size(), 1u);
+    const auto& cp = points.front();
+    const auto shift = cp.GradientPathInitVector(.02);
+    const auto trace = [&](auto point) {
+        std::vector<CriticalPoint::PointType> path{point};
+        auto grad = CriticalPoint::CalculateEDinPoint(point, fixture.grid, fixture.splines).grad;
+        for (size_t i = 0; i < 249; ++i) {
+            const auto norm = grad.r();
+            if (norm == 0 || !std::isfinite(norm)) break;
+            const auto next = point + grad * (1 / norm) * .02;
+            const auto next_grad = CriticalPoint::CalculateEDinPoint(next, fixture.grid, fixture.splines).grad;
+            if (CriticalPoint::PointType::Scalar(grad, next_grad) <= 0) break;
+            path.push_back(next);
+            point = next;
+            grad = next_grad;
+        }
+        return path;
+    };
+    const auto [positive, negative] = cp.CalculatePaths<.02>(fixture.grid, fixture.splines);
+    const auto compare = [](const auto& reference, const auto& actual) {
+        ASSERT_GT(reference.size(), 1u);
+        ASSERT_EQ(reference.size(), actual.size());
+        for (size_t i = 0; i < reference.size(); ++i)
+            EXPECT_LE((reference[i] - actual[i]).r(), 1e-3);
+    };
+    compare(trace(cp.pos_ + shift), positive);
+    compare(trace(cp.pos_ - shift), negative);
 }

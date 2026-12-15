@@ -238,9 +238,15 @@ namespace cpplib {
 
 			// Horner's method for stable evaluation
 			phi = std::fma(std::fma(std::fma(dr, a, b), dr, c), dr, d);
-			dphi = std::fma(std::fma(3.0 * dr, a, 2.0 * b), dr, c);
+			dphi = firstDerivative(dr, a, b, c);
 			ddphi = std::fma(6.0 * dr, a, 2.0 * b);
 		}
+
+        value_type derivative(value_type r) const {
+            if (m_ == 0 || r < r0() || r > radius()) return 0;
+            const auto idx = find_active_spline(r);
+            return firstDerivative(r - knots_[idx], a_[idx], b_[idx], c_[idx]);
+        }
 
         value_type value(value_type r) const {
             if(m_==0||r>radius())return 0.;
@@ -286,6 +292,10 @@ namespace cpplib {
         }
 
 	private:
+        static value_type firstDerivative(value_type dr, value_type a, value_type b, value_type c) {
+            return std::fma(std::fma(3.0 * dr, a, 2.0 * b), dr, c);
+        }
+
         size_t find_active_spline(value_type r) const {
             // Use the first interval at/below its node; use the last
             // polynomial at the endpoint. Interior queries use their actual knots.
@@ -320,6 +330,13 @@ namespace cpplib {
 		TripleDouble evaluate(const PointType& x_minus_c) const {
 			return evaluateWithRadius(x_minus_c,std::hypot(x_minus_c[0],x_minus_c[1],x_minus_c[2]));
 		}
+        PointType gradientWithRadius(const PointType& displacement, value_type r) const {
+            if (r == 0 || r < spline.r0() || r > spline.radius()) return {};
+            const auto dphi = spline.derivative(r);
+            const auto u = displacement / r;
+            return {dphi * u[0], dphi * u[1], dphi * u[2]};
+        }
+
 		// Use a radius already computed from this displacement.
 		TripleDouble evaluateWithRadius(const PointType& x_minus_c,value_type r) const {
 			if (r > spline.radius()) {
