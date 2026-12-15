@@ -462,10 +462,13 @@ namespace cpplib {
 
         static PointType CalculateGradient(PointType point, const PointsSoA<value_type>& psoa,
                 const std::vector<RadialSpline>& splines) {
+            // Restrict the field used for path tracing to a 4 Å neighborhood.
+            constexpr value_type path_cutoff = 4.0;
             PointType result{};
             forEachDensityProfile(point, psoa, splines, [&](const auto& spline, const PointType& delta) {
                 const auto r = FindCPRadius(delta, spline);
-                result += spline.gradientWithRadius(delta, r);
+                if (r <= path_cutoff)
+                    result += spline.gradientWithRadius(delta, r);
             });
             return result;
         }
