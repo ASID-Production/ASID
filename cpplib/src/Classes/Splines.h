@@ -124,6 +124,7 @@ namespace cpplib {
             r_max_ = knots.back();
             std::copy(knots.begin(), knots.end(), knots_.begin());
             std::fill(knots_.begin() + knots.size(), knots_.end(), 0.0);
+            buildIntervalLookup();
 
 			// Fixed compile-time dimensions for stack allocations
 			constexpr size_t n_max = SIZE + 1;
@@ -218,6 +219,7 @@ namespace cpplib {
 		/// @param phi returns value of spline at r
 		/// @param dphi returns value of 1-st derivative of spline at r
 		/// @param ddphi returns value of 2-nd derivative of spline at r
+		template<bool indexed = false>
 		void eval(value_type r, value_type& phi, value_type& dphi, value_type& ddphi) const {
             if (m_ == 0 || r > radius()) {
                 phi = dphi = ddphi = 0;
@@ -228,7 +230,7 @@ namespace cpplib {
                 dphi = ddphi = 0;
                 return;
             }
-            const auto idx = find_active_spline(r);
+            const auto idx = find_active_spline<indexed>(r);
 
 			const auto a = a_[idx];
 			const auto b = b_[idx];
@@ -296,11 +298,40 @@ namespace cpplib {
             return std::fma(std::fma(3.0 * dr, a, 2.0 * b), dr, c);
         }
 
+        static constexpr size_t interval_bins = 1024;
+
+        void buildIntervalLookup() {
+            interval_scale_ = 0;
+            if (m_ <= 1 || m_ > std::numeric_limits<uint16_t>::max()) return;
+            const auto scale = interval_bins / r_max_;
+            if (!std::isfinite(scale)) return;
+
+            // Store the interval at the midpoint of each uniform radius bin.
+            // Advance through the actual (possibly nonuniform) knots just once.
+            size_t interval = 0;
+            for (size_t bin = 0; bin < interval_bins; ++bin) {
+                const auto midpoint = r_max_ * ((bin + 0.5) / interval_bins);
+                while (interval + 1 < m_ && knots_[interval + 1] <= midpoint)
+                    ++interval;
+                interval_lookup_[bin] = static_cast<uint16_t>(interval);
+            }
+            interval_scale_ = scale;
+        }
+
+        template<bool indexed = false>
         size_t find_active_spline(value_type r) const {
             // Use the first interval at/below its node; use the last
             // polynomial at the endpoint. Interior queries use their actual knots.
-            if (r <= knots_[0]) return 0;
+            if (!(r > knots_[0])) return 0;
             if (r >= r_max_) return m_ - 1;
+            if constexpr (indexed) {
+                const auto bin = r * interval_scale_;
+                if (bin >= 0 && bin < interval_bins) {
+                    const auto candidate = interval_lookup_[static_cast<size_t>(bin)];
+                    if (knots_[candidate] <= r && r < knots_[candidate + 1])
+                        return candidate;
+                }
+            }
             return static_cast<size_t>(std::upper_bound(knots_.begin(), knots_.begin()+m_+1, r)
                                        - knots_.begin() - 1);
         }
@@ -313,6 +344,8 @@ namespace cpplib {
 
 		value_type r_max_ = 0; // x = knot[last]
 		size_t m_ = 0; // Precalculated active intervals count to optimize hot path
+        value_type interval_scale_ = 0;
+        std::array<uint16_t, interval_bins> interval_lookup_{};
 	};
 
 	class RadialSpline {
@@ -338,6 +371,7 @@ namespace cpplib {
         }
 
 		// Use a radius already computed from this displacement.
+		template<bool indexed = false>
 		TripleDouble evaluateWithRadius(const PointType& x_minus_c,value_type r) const {
 			if (r > spline.radius()) {
 				return TripleDouble{}; // Return zero-initialized struct
@@ -345,7 +379,7 @@ namespace cpplib {
 			value_type phi;
 			value_type dphi;
 			value_type ddphi;
-			spline.eval(r, phi, dphi, ddphi);
+			spline.eval<indexed>(r, phi, dphi, ddphi);
 
 			TripleDouble result(phi);
 

@@ -87,3 +87,33 @@ TEST(SplinesTest, TinyRadiusDoesNotUnderflowToCenter) {
     for(int i=0;i<3;++i) EXPECT_NEAR(value.hess.El(i,i),center.hess.El(i,i),1e-12);
     EXPECT_NEAR(value.grad[0] / 1e-200, center.hess.El(0,0), 1e-12);
 }
+
+
+TEST(SplinesTest, IntervalLookupEvaluatesTheSamePolynomialAtAndBetweenKnots) {
+    CubicSpline<> spline(1e-6, 20, 576, std::vector<double>(577, 0.));
+    const auto logarithmic_knots = std::vector<double>(spline.knots().begin(), spline.knots().end());
+    auto values = std::vector<double>{};
+    const auto verify = [&](const std::vector<double>& knots) {
+        values.clear();
+        for (size_t i = 0; i < knots.size(); ++i)
+            values.push_back(1. / (i + 1));
+        spline.create(knots, values);
+        const auto compare = [&](double r) {
+            double value, derivative, curvature, indexed_value, indexed_derivative, indexed_curvature;
+            spline.eval(r, value, derivative, curvature);
+            spline.eval<true>(r, indexed_value, indexed_derivative, indexed_curvature);
+            EXPECT_EQ(indexed_value, value) << r;
+            EXPECT_EQ(indexed_derivative, derivative) << r;
+            EXPECT_EQ(indexed_curvature, curvature) << r;
+        };
+        for (const auto r : knots) {
+            compare(r);
+            compare(std::nextafter(r, -std::numeric_limits<double>::infinity()));
+            compare(std::nextafter(r, std::numeric_limits<double>::infinity()));
+        }
+        for (size_t i = 0; i < 8192; ++i) compare(knots.back() * (i / 8192.));
+    };
+    verify(logarithmic_knots);
+    verify({0, 0.01, 0.012, 0.013, 1.5, 1.5001, 2.5, 7.3});
+    verify({1, 2}); // Rebuilding with one interval must disable the old table.
+}

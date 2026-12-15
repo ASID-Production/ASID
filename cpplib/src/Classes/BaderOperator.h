@@ -402,7 +402,7 @@ namespace cpplib {
 
             forEachDensityProfile(point, psoa, splines, [&](const auto& spline, const PointType& delta) {
                 if constexpr (fast_radius)
-                    result += spline.evaluateWithRadius(delta, FindCPRadius(delta, spline));
+                    result += spline.template evaluateWithRadius<true>(delta, FindCPRadius(delta, spline));
                 else
                     result += spline.evaluate(delta);
             });
