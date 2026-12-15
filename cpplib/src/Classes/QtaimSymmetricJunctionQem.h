@@ -64,15 +64,18 @@ public:
     }
 
     std::optional<std::vector<Proposal>> proposeOrbit(const SharedRepairMesh& mesh,const RoundMesh& round,
-                                                     EdgeKey edge,bool short_only,double length_limit) const {
+                                                     EdgeKey edge,bool short_only,double length_limit,
+                                                     CandidateScratch& scratch) const {
         if constexpr(Faces)if(!faceInterior(round,edge))return {};
-        auto representative=propose(mesh,round,edge,short_only);
+        auto representative=propose(mesh,round,edge,short_only,scratch);
         if(!representative)return {};
         if constexpr(Faces)if(representative->error>face_tolerance_)return {};
         const auto displacement=representative->point-mesh.positions[representative->keep];
         std::vector<Proposal> group;
         group.push_back(std::move(*representative));
-        std::vector<SurfaceIndex> touched=group.front().touched;
+        auto& touched=scratch.orbit_touched;
+        const auto& representative_touched=group.front().touched;
+        touched.assign(representative_touched.begin(),representative_touched.end());
         const auto& eligible=Faces||short_only?round.edges:round.junction_edges;
         for(size_t i=0;i<operations_.size();++i) {
             const auto& op=operations_[i];
@@ -93,7 +96,7 @@ public:
             const double length2=edgeLengthSquared(mesh,mapped);
             if(short_only?length2>=length_limit:length2>length_limit)return {};
             const ImagePlacement placement{keep.vertex,point};
-            auto copy=propose<true>(mesh,round,mapped,short_only,&placement);
+            auto copy=propose<true>(mesh,round,mapped,short_only,scratch,&placement);
             if(!copy||std::any_of(copy->touched.begin(),copy->touched.end(),[&](auto v) {
                 return std::binary_search(touched.begin(),touched.end(),v);
             }))return {};

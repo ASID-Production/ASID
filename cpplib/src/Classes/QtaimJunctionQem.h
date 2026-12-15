@@ -110,6 +110,13 @@ struct Arc {
     auto operator<=>(const Arc&) const=default;
 };
 
+// Temporary storage lives for one simplify call and belongs to one worker.
+struct CandidateScratch {
+    std::vector<ExteriorSide> before, after;
+    std::vector<Arc> arcs;
+    std::vector<SurfaceIndex> orbit_touched;
+};
+
 struct Replacement {
     size_t index;
     SharedRepairTriangle triangle;
@@ -216,7 +223,7 @@ struct ImagePlacement {
 
 template<bool Image=false>
 inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundMesh& round,EdgeKey edge,bool short_only,
-                                      const ImagePlacement* placement=nullptr) {
+                                      CandidateScratch& scratch,const ImagePlacement* placement=nullptr) {
     if(edge.a==edge.b)return {};
     Proposal candidate{edge,edge.a,edge.b,edge.shift,mesh.positions[edge.a]};
     const bool reverse=[&] {
@@ -232,8 +239,12 @@ inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundM
     const auto vector=position(mesh,{v,candidate.shift})-base;
     std::set_union(round.rings[u].begin(),round.rings[u].end(),round.rings[v].begin(),round.rings[v].end(),
                    std::back_inserter(candidate.affected));
-    std::vector<ExteriorSide> before,after;
-    std::vector<Arc> arcs;
+    auto& before=scratch.before;
+    auto& after=scratch.after;
+    auto& arcs=scratch.arcs;
+    before.clear();
+    after.clear();
+    arcs.clear();
     double a=0.,b=0.,c=0.,weights=0.;
     for(size_t id:candidate.affected) {
         const auto& original=mesh.triangles[id];
@@ -367,6 +378,7 @@ inline JunctionQemReport simplify(SharedRepairMesh& mesh,const JunctionQemOption
     }
     struct CandidateEdge {EdgeKey edge;double length2;};
     const double limit=options.spacing*options.spacing;
+    std::vector<CandidateScratch> scratch(pool ? pool->size() : 1);
     const auto run=[&](bool short_only) {
         for(size_t iteration=0;iteration<options.max_rounds;++iteration) {
             const auto round=describe(mesh,short_only);
@@ -383,11 +395,19 @@ inline JunctionQemReport simplify(SharedRepairMesh& mesh,const JunctionQemOption
             if(eligible.empty())break;
             if(!short_only)report.candidates+=eligible.size();
             std::vector<std::optional<Candidate>> proposals(eligible.size());
-            relaxation_detail::parallel(pool,eligible.size(),[&](size_t i,auto&) {
+            const auto evaluate=[&](size_t i,CandidateScratch& local) {
                 if constexpr(symmetric)
-                    proposals[i]=symmetry.proposeOrbit(mesh,round,eligible[i].edge,short_only,length_limit);
-                else proposals[i]=propose(mesh,round,eligible[i].edge,short_only);
-            },"qtaim.junction-qem.candidates");
+                    proposals[i]=symmetry.proposeOrbit(mesh,round,eligible[i].edge,short_only,length_limit,local);
+                else proposals[i]=propose(mesh,round,eligible[i].edge,short_only,local);
+            };
+            if(pool) {
+                pool->parallel_for<CandidateScratch*>(eligible.size(),
+                    [&](voronoi::WorkerContext& context) {return &scratch[context.index];},
+                    [&](size_t i,CandidateScratch* local) {evaluate(i,*local);},
+                    "qtaim.junction-qem.candidates");
+            } else {
+                for(size_t i=0;i<eligible.size();++i)evaluate(i,scratch.front());
+            }
             std::vector<size_t> order;
             for(size_t i=0;i<eligible.size();++i)if(proposals[i])order.push_back(i);
             std::sort(order.begin(),order.end(),[&](size_t a,size_t b) {
