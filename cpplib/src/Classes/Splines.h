@@ -40,13 +40,47 @@
 
 namespace cpplib {
 
+    struct SymmetricHessian {
+        using Matrix = geometry::Matrix<double>;
+        using Point = geometry::Point<double>;
+
+        // Upper triangle in row order: xx, xy, xz, yy, yz, zz.
+        std::array<double, 6> upper{};
+
+        constexpr double& El(size_t i, size_t j) noexcept {
+            return upper[index(i, j)];
+        }
+        constexpr double El(size_t i, size_t j) const noexcept {
+            return upper[index(i, j)];
+        }
+
+        Point operator*(const Point& point) const noexcept {
+            const auto dot = [&](double x, double y, double z) {
+                return std::fma(x, point[0], std::fma(y, point[1], z * point[2]));
+            };
+            const auto& [xx, xy, xz, yy, yz, zz] = upper;
+            return {dot(xx, xy, xz), dot(xy, yy, yz), dot(xz, yz, zz)};
+        }
+
+        Matrix::EigenType EigenvaluesAndVectors() const noexcept {
+            const auto& [xx, xy, xz, yy, yz, zz] = upper;
+            return Matrix(Matrix::array_type{xx, xy, xz, xy, yy, yz, xz, yz, zz}).EigenvaluesAndVectors();
+        }
+
+    private:
+        static constexpr size_t index(size_t i, size_t j) noexcept {
+            if (i > j) std::swap(i, j);
+            return i == 0 ? j : i + j + 1;
+        }
+    };
+
     // Value and Cartesian derivatives in the supplied coordinate/density units.
     // No physical-unit conversion is performed; see docs/QTAIM_CONTRACT.md.
     // DensityParser converts ED.txt to A and electrons/A^3 before construction.
 	struct TripleDouble {
 		using value_type = double;
 		using grad_type = geometry::Point<value_type>;
-		using hess_type = geometry::Matrix<value_type>;
+		using hess_type = SymmetricHessian;
 
 		value_type val = 0.0;
 		grad_type grad = {};
@@ -61,8 +95,8 @@ namespace cpplib {
 			for (size_t i = 0; i < 3; ++i) {
 				grad[i] += other.grad[i];
 			}
-			for (size_t i = 0; i < 9; ++i) {
-				hess[i] += other.hess[i];
+			for (size_t i = 0; i < hess.upper.size(); ++i) {
+				hess.upper[i] += other.hess.upper[i];
 			}
 			return *this;
 		}
@@ -73,8 +107,8 @@ namespace cpplib {
 			for (size_t i = 0; i < 3; ++i) {
 				result.grad[i] = a.grad[i] + b.grad[i];
 			}
-			for (size_t i = 0; i < 9; ++i) {
-				result.hess[i] = a.hess[i] + b.hess[i];
+			for (size_t i = 0; i < result.hess.upper.size(); ++i) {
+				result.hess.upper[i] = a.hess.upper[i] + b.hess.upper[i];
 			}
 			return result;
 		}
@@ -387,19 +421,20 @@ namespace cpplib {
             // contributions are still accumulated by the caller.
             if (r < spline.r0()) return result;
             if (r == 0) {
-                for (size_t i = 0; i < 3; ++i) result.hess.El(i,i) = ddphi;
+                result.hess.upper = {ddphi, 0, 0, ddphi, 0, ddphi};
                 return result;
             }
             // Unit-vector form avoids 1/r^2 overflow. There is no epsilon sphere:
             // every positive radius uses the radial derivatives of the same spline.
             const auto u = x_minus_c / r;
             const auto tangential = dphi / r;
-            for (size_t i = 0; i < 3; ++i) {
-                result.grad[i] = dphi * u[i];
-                for (size_t j = 0; j < 3; ++j)
-                    result.hess.El(i,j) = (ddphi - tangential) * u[i] * u[j];
-                result.hess.El(i,i) += tangential;
-            }
+            const auto radial_minus_tangential = ddphi - tangential;
+            const auto x = radial_minus_tangential * u[0];
+            const auto y = radial_minus_tangential * u[1];
+            const auto z = radial_minus_tangential * u[2];
+            result.grad = {dphi * u[0], dphi * u[1], dphi * u[2]};
+            result.hess.upper = {x*u[0] + tangential, x*u[1], x*u[2],
+                                 y*u[1] + tangential, y*u[2], z*u[2] + tangential};
 			return result;
 		}
 

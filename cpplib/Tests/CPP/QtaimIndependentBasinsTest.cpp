@@ -29,7 +29,7 @@ IndependentBasins octahedron(Point offset={}) {
 struct Radial {
     TripleDouble operator()(const Point& p)const {
         const double a=p.rSq()-1;TripleDouble f(20+.5*a*a);f.grad=p*(2*a);
-        for(size_t i=0;i<3;++i)for(size_t j=0;j<3;++j)f.hess.El(i,j)=4*p[i]*p[j]+(i==j?2*a:0);return f;
+        for(size_t i=0;i<3;++i)for(size_t j=i;j<3;++j)f.hess.El(i,j)=4*p[i]*p[j]+(i==j?2*a:0);return f;
     }
 };
 SurfaceState periodic(Cell cell,size_t atoms=1) {

@@ -85,7 +85,7 @@ void expectSamePoints(const std::vector<CriticalPoint>& a,const std::vector<Crit
         EXPECT_EQ(a[i].pos_.a,b[i].pos_.a);
         EXPECT_EQ(a[i].value_.val,b[i].value_.val);
         EXPECT_EQ(a[i].value_.grad.a,b[i].value_.grad.a);
-        for(size_t j=0;j<9;++j) EXPECT_EQ(a[i].value_.hess[j],b[i].value_.hess[j]);
+        EXPECT_EQ(a[i].value_.hess.upper, b[i].value_.hess.upper);
     }
 }
 }
@@ -173,7 +173,8 @@ TEST(BaderRegressionTest, FindCPFastFieldMatchesRobustRadiusAtSplineBoundaries) 
         };
         close(expected.val, actual.val);
         for (size_t j = 0; j < 3; ++j) close(expected.grad[j], actual.grad[j]);
-        for (size_t j = 0; j < 9; ++j) close(expected.hess[j], actual.hess[j]);
+        for (size_t j = 0; j < expected.hess.upper.size(); ++j)
+            close(expected.hess.upper[j], actual.hess.upper[j]);
     };
     for (double knot : splines[0].spline.knots()) {
         compare({std::nextafter(knot, 0.), 0, 0});

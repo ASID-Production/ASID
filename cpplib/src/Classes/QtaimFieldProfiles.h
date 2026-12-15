@@ -79,7 +79,7 @@ public:
                     const double rho = value.val;
                     value.val = weight * rho;
                     value.grad = grad * weight + n * (rho * first);
-                    for (size_t a = 0; a < 3; ++a) for (size_t b = 0; b < 3; ++b) {
+                    for (size_t a = 0; a < 3; ++a) for (size_t b = a; b < 3; ++b) {
                         const double nn = n[a] * n[b];
                         value.hess.El(a,b) = weight * value.hess.El(a,b) +
                             first * (n[a]*grad[b] + grad[a]*n[b]) +

@@ -117,3 +117,23 @@ TEST(SplinesTest, IntervalLookupEvaluatesTheSamePolynomialAtAndBetweenKnots) {
     verify({0, 0.01, 0.012, 0.013, 1.5, 1.5001, 2.5, 7.3});
     verify({1, 2}); // Rebuilding with one interval must disable the old table.
 }
+
+
+TEST(SplinesTest, CompactHessianPreservesLinearAlgebra) {
+    static_assert(sizeof(cpplib::TripleDouble::hess_type) == 6 * sizeof(double));
+    const cpplib::SymmetricHessian packed{{1, 2, 3, 4, 5, 6}};
+    using Matrix = cpplib::geometry::Matrix<double>;
+    const Matrix full(Matrix::array_type{1, 2, 3, 2, 4, 5, 3, 5, 6});
+    const cpplib::geometry::Point<double> v{.125, -.75, 1.5};
+    EXPECT_EQ((packed * v).a, (full * v).a);
+    for (size_t i = 0; i < 3; ++i)
+        for (size_t j = 0; j < 3; ++j)
+            EXPECT_EQ(packed.El(i,j), full.El(i,j));
+    EXPECT_EQ(packed.EigenvaluesAndVectors().values, full.EigenvaluesAndVectors().values);
+    cpplib::TripleDouble sample;
+    sample.hess = packed;
+    const auto sum = sample + sample;
+    sample += sample;
+    EXPECT_EQ(sample.hess.upper, sum.hess.upper);
+    EXPECT_EQ(sample.hess.El(2,1), 10.);
+}
