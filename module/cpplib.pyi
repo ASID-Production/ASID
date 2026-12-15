@@ -414,3 +414,20 @@ def VoronoiCalculation(cell_params: List[float],
     exterior cutoff boundary. Polygon shifts are lattice translations.
     """
     ...
+
+
+def FindCP(cell: List[float],
+           symm: List[str],
+           atoms: List[Tuple[int, float, float, float]],
+           cutoff: float,
+           *,
+           threads: int = 1) -> None:
+    """Find critical points and bond paths in a periodic crystal.
+
+    Cell parameters are a, b, c in angstroms and alpha, beta, gamma in degrees.
+    Atoms contain atomic numbers and fractional coordinates. Cutoff is in angstroms.
+    Writes CPs.pdb and paths.pdb in the current directory, in deterministic order.
+    threads is a positive requested worker count; the default is sequential.
+    The effective worker count is limited by available hardware and tasks.
+    """
+    ...

@@ -56,3 +56,104 @@ TEST(BaderRegressionTest, DensityNeighborhoodDoesNotWrapIntoOtherRows) {
     grid.cartesians = {0, 0, 0, 2000, 2000, 2000};
     EXPECT_THROW(grid.calculateSpatialIndexes(1), std::length_error);
 }
+
+namespace {
+struct FindCPFixture {
+    std::vector<RadialSpline> splines;
+    PointsSoA<double> grid;
+    FindCPFixture() {
+        splines.emplace_back(1,2,1,std::vector<double>{2,0});
+        grid.cartesians={-3,-4,-4,8*70+4,4,4};
+        for (size_t i=0; i<70; ++i) {
+            const double x=8.*i;
+            grid.addPoint({x-1.5,0,0},static_cast<uint32_t>(2*i),0);
+            grid.addPoint({x+1.5,0,0},static_cast<uint32_t>(2*i+1),0);
+        }
+        grid.calculateSpatialIndexes(1);
+    }
+    std::vector<CriticalPoint> seeds(size_t n) const {
+        std::vector<CriticalPoint> points;
+        for(size_t i=0;i<n;++i)
+            points.emplace_back(CriticalPoint::TYPE::B, CriticalPoint::PointType{8.*(69-i)+.02,.01,.01});
+        return points;
+    }
+};
+void expectSamePoints(const std::vector<CriticalPoint>& a,const std::vector<CriticalPoint>& b) {
+    ASSERT_EQ(a.size(),b.size());
+    for(size_t i=0;i<a.size();++i) {
+        EXPECT_EQ(a[i].type_,b[i].type_);
+        EXPECT_EQ(a[i].pos_.a,b[i].pos_.a);
+        EXPECT_EQ(a[i].value_.val,b[i].value_.val);
+        EXPECT_EQ(a[i].value_.grad.a,b[i].value_.grad.a);
+        for(size_t j=0;j<9;++j) EXPECT_EQ(a[i].value_.hess[j],b[i].value_.hess[j]);
+    }
+}
+}
+TEST(BaderRegressionTest, FindCPWorkersPreserveCandidateAndPathOrder) {
+    FindCPFixture fixture;
+    auto initial=fixture.seeds(70);
+    initial.insert(initial.begin()+10,CriticalPoint(CriticalPoint::TYPE::B,{0,3,0}));
+    initial.push_back(initial.front()); // Equal coordinates before deduplication.
+    auto expected=initial;
+    // Reference the original single-threaded loop, including stable compaction.
+    size_t write=0;
+    for(size_t i=0;i<expected.size();++i) {
+        auto& cp=expected[i];
+        cp.UpdateVal(CriticalPoint::CalculateEDinPoint(cp.pos_,fixture.grid,fixture.splines));
+        if(!BaderOperator::OptimizePoint(cp,fixture.grid,fixture.splines,1e-12)) continue;
+        if(write!=i) expected[write]=std::move(cp);
+        ++write;
+    }
+    expected.erase(expected.begin()+write,expected.end());
+    ASSERT_EQ(expected.size(),71u);
+    auto serial=initial;
+    BaderOperator::OptimizeCriticalPoints(serial,fixture.grid,fixture.splines,1e-12);
+    expectSamePoints(expected,serial);
+    BaderOperator::deleteAllDublicates(expected,.05);
+    ASSERT_EQ(expected.size(),70u);
+    const auto expected_paths=BaderOperator::CalculateBondPaths<.02>(expected,fixture.grid,fixture.splines);
+    ASSERT_EQ(expected_paths.size(),140u);
+    size_t reference_index=0;
+    for(const auto& cp:expected) {
+        auto [a,b]=cp.CalculatePaths<.02>(fixture.grid,fixture.splines);
+        for(const auto* path:{&a,&b}) {
+            ASSERT_EQ(path->size(),expected_paths[reference_index].size());
+            for(size_t k=0;k<path->size();++k) EXPECT_EQ((*path)[k].a,expected_paths[reference_index][k].a);
+            ++reference_index;
+        }
+    }
+    for(size_t count : {1u,2u,4u,8u}) {
+        voronoi::WorkerPool pool(count);
+        auto actual=initial;
+        BaderOperator::OptimizeCriticalPoints(actual,fixture.grid,fixture.splines,1e-12,&pool);
+        expectSamePoints(serial,actual);
+        BaderOperator::deleteAllDublicates(actual,.05);
+        expectSamePoints(expected,actual);
+        const auto paths=BaderOperator::CalculateBondPaths<.02>(actual,fixture.grid,fixture.splines,&pool);
+        ASSERT_EQ(paths.size(),expected_paths.size());
+        for(size_t i=0;i<paths.size();++i) {
+            ASSERT_EQ(paths[i].size(),expected_paths[i].size());
+            for(size_t k=0;k<paths[i].size();++k) EXPECT_EQ(paths[i][k].a,expected_paths[i][k].a);
+        }
+        const auto report=pool.memoryReport();
+        EXPECT_EQ(report.stages.at("findcp.optimize").maximum_active_workers,count);
+        EXPECT_EQ(report.stages.at("findcp.paths").maximum_active_workers,count);
+    }
+}
+TEST(BaderRegressionTest, FindCPWorkersHandleEmptySmallAndRejectedBatches) {
+    FindCPFixture fixture;
+    voronoi::WorkerPool pool(4);
+    for(size_t n : {0u,1u,63u,64u,65u}) {
+        auto serial=fixture.seeds(n), parallel=serial;
+        BaderOperator::OptimizeCriticalPoints(serial,fixture.grid,fixture.splines,1e-12);
+        BaderOperator::OptimizeCriticalPoints(parallel,fixture.grid,fixture.splines,1e-12,&pool);
+        expectSamePoints(serial,parallel);
+        ASSERT_EQ(serial.size(),n);
+        const auto paths=BaderOperator::CalculateBondPaths<.02>(parallel,fixture.grid,fixture.splines,&pool);
+        EXPECT_EQ(paths.size(),2*n);
+    }
+    std::vector<CriticalPoint> rejected(64,CriticalPoint(CriticalPoint::TYPE::B,{0,3,0}));
+    BaderOperator::OptimizeCriticalPoints(rejected,fixture.grid,fixture.splines,1e-12,&pool);
+    EXPECT_TRUE(rejected.empty());
+    EXPECT_TRUE(BaderOperator::CalculateBondPaths<.02>(rejected,fixture.grid,fixture.splines,&pool).empty());
+}

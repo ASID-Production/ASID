@@ -33,6 +33,7 @@
 #include <string>
 #include <regex>
 #include <tuple>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -205,6 +206,18 @@ static PyObject* python_entry(PyObject* self, PyObject* args) noexcept {
 		if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "Unknown C++ exception in cpplib");
 	}
 	return nullptr;
+}
+
+template <PyObject* (*Entry)(PyObject*, PyObject*, PyObject*)>
+static PyObject* python_keyword_entry(PyObject* self, PyObject* args, PyObject* kwargs) noexcept {
+    try {
+        return Entry(self, args, kwargs);
+    } catch (const std::exception& e) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, e.what());
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "Unknown C++ exception in cpplib");
+    }
+    return nullptr;
 }
 
 template <char times>
@@ -945,16 +958,20 @@ namespace {
 							 "unit_cell", py_util::convert(atoms));
 	}
 
-	static PyObject* cpplib_FindCP(PyObject* self, PyObject* args) {
+	static PyObject* cpplib_FindCP(PyObject* self, PyObject* args, PyObject* kwargs) {
 		using BaderOperator = cpplib::BaderOperator;
 
 		PyObject* ocell = NULL;
 		PyObject* osymm = NULL;
 		PyObject* otuples = NULL;
 		double cutoff_tmp = 6.0;
-		if (!PyArg_ParseTuple(args, "OOOd", &ocell, &osymm, &otuples, &cutoff_tmp)) {
-			return nullptr;
-		}
+        Py_ssize_t threads = 1;
+        static const char* names[] = {"cell", "symm", "atoms", "cutoff", "threads", nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOOd|$n:FindCP",
+                const_cast<char**>(names), &ocell, &osymm, &otuples, &cutoff_tmp, &threads))
+            return nullptr;
+        if (threads < 1)
+            invalid_python_input(PyExc_ValueError, "Expected threads >= 1");
 
 		if (!std::isfinite(cutoff_tmp) || cutoff_tmp <= 0)
             invalid_python_input(PyExc_ValueError, "cutoff must be finite and positive");
@@ -997,29 +1014,20 @@ namespace {
 		cpplib::PointsSoA<double> psoa;
 		psoa.initializeWithPeriodicImages(buildresult.atoms.points, buildresult.atoms.types, cell.fracToCart(), cell.cartToFrac(), ED_cutoff);
 
-		// Optimize points
-		size_t converged = 0;
-		for (size_t i = 0; i < critical_points.size(); ++i) {
-			auto& cp = critical_points[i];
-			cp.UpdateVal(CriticalPoint::CalculateEDinPoint(cp.pos_, psoa, ed.splines()));
-			if (!BaderOperator::OptimizePoint(cp, psoa, ed.splines(), 1.e-12))
-				continue;
-			if (converged != i) critical_points[converged] = std::move(cp);
-			++converged;
-		}
-		critical_points.erase(critical_points.begin() + converged, critical_points.end());
+        // Native workers never call the Python C API. Keep the GIL while
+        // FindCP still uses fixed filenames in the process working directory.
+        size_t effective_threads = std::min(static_cast<size_t>(threads), critical_points.size());
+        const auto hardware_threads = std::thread::hardware_concurrency();
+        effective_threads = std::min(effective_threads, static_cast<size_t>(std::max(1u, hardware_threads)));
+        std::unique_ptr<voronoi::WorkerPool> pool;
+        if (effective_threads > 1)
+            pool = std::make_unique<voronoi::WorkerPool>(effective_threads);
 
-		BaderOperator::deleteAllDublicates(critical_points, 0.05);
+        BaderOperator::OptimizeCriticalPoints(critical_points, psoa, ed.splines(), 1.e-12, pool.get());
+        BaderOperator::deleteAllDublicates(critical_points, 0.05);
 
-		constexpr CriticalPoint::value_type step = 0.02;
-		std::vector<std::vector<PointType>> paths;
-		for (const auto& cp : critical_points) {
-			if (cp.type_ != CriticalPoint::TYPE::B)
-				continue;
-			auto [p1, p2] = cp.CalculatePaths<step>(psoa, ed.splines());
-			paths.push_back(p1);
-			paths.push_back(p2);
-		}
+        constexpr CriticalPoint::value_type step = 0.02;
+        auto paths = BaderOperator::CalculateBondPaths<step>(critical_points, psoa, ed.splines(), pool.get());
 
 		// Write points
 		BaderOperator::writeCriticalPointsToFile(critical_points, "CPs.pdb");
@@ -1208,7 +1216,10 @@ namespace {
 		{ "SortDatabase", python_entry<cpplib_SortDatabase>, METH_O, "Sort graph"},
 		{ "Cluster", python_entry<cpplib_Cluster>, METH_VARARGS, "Create cluster"},
 		{ "VoronoiCalculation", python_entry<cpplib_Voronoi>, METH_VARARGS, "Calculate Voronoi cells"},
-		{ "FindCP", python_entry<cpplib_FindCP>, METH_VARARGS, "Find CP in crystal"},
+		{"FindCP", reinterpret_cast<PyCFunction>(reinterpret_cast<void(*)(void)>(python_keyword_entry<cpplib_FindCP>)),
+          METH_VARARGS | METH_KEYWORDS, "FindCP(cell, symm, atoms, cutoff, *, threads=1) -> None. "
+          "Find critical points and bond paths in a crystal; write CPs.pdb and paths.pdb. "
+          "threads is a positive requested worker count, bounded by available hardware and tasks."},
 
 
 		{ NULL, NULL, 0, NULL }

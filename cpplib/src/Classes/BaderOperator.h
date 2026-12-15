@@ -46,6 +46,7 @@
 #include "../Classes/Reader.h"
 #include "../Classes/Splines.h"
 #include "../Classes/Voronoi.h"
+#include "../Classes/WorkerPool.h"
 
 namespace cpplib {
 	class ElectronDensity;
@@ -822,6 +823,47 @@ namespace cpplib {
             return OptimizePoint(cp, psoa, ElectronDensity::instance().splines(), end_sq);
         }
 
+        // Each candidate owns its RFO state; the spatial grid and splines are read-only.
+        // Compact only after every task has completed, preserving the original seed order.
+        static void OptimizeCriticalPoints(std::vector<CriticalPoint>& points,
+                const PointsSoA<value_type>& psoa, const std::vector<RadialSpline>& splines,
+                value_type end_sq, voronoi::WorkerPool* pool=nullptr) {
+            std::vector<uint8_t> converged(points.size(), 0);
+            RunFindCPTasks(pool, points.size(), [&](size_t i) {
+                auto& cp = points[i];
+                cp.UpdateVal(CriticalPoint::CalculateEDinPoint(cp.pos_, psoa, splines));
+                converged[i] = OptimizePoint(cp, psoa, splines, end_sq);
+            }, "findcp.optimize");
+            size_t write = 0;
+            for (size_t i=0; i<points.size(); ++i) {
+                if (!converged[i]) continue;
+                if (write != i) points[write] = std::move(points[i]);
+                ++write;
+            }
+            points.erase(points.begin()+write, points.end());
+        }
+
+        // Distinct BCPs can be traced independently. Fixed slots preserve the
+        // legacy BCP order and positive/negative path order, without shared push_back.
+        template<value_type step>
+        static std::vector<std::vector<PointType>> CalculateBondPaths(
+                const std::vector<CriticalPoint>& points, const PointsSoA<value_type>& psoa,
+                const std::vector<RadialSpline>& splines, voronoi::WorkerPool* pool=nullptr) {
+            std::vector<size_t> indices;
+            for (size_t i=0; i<points.size(); ++i)
+                if (points[i].type_ == CriticalPoint::TYPE::B) indices.push_back(i);
+            std::vector<std::vector<PointType>> paths;
+            if (indices.size() > paths.max_size()/2)
+                throw std::length_error("FindCP: too many bond paths");
+            paths.resize(2*indices.size());
+            RunFindCPTasks(pool, indices.size(), [&](size_t i) {
+                auto [positive, negative] = points[indices[i]].CalculatePaths<step>(psoa, splines);
+                paths[2*i] = std::move(positive);
+                paths[2*i+1] = std::move(negative);
+            }, "findcp.paths");
+            return paths;
+        }
+
 		static std::string criticalPointsToPDB_fast(const std::vector<CriticalPoint>& cps) {
 			static constexpr std::array<const char*, 4> typeToElem = {
 				"C", // N
@@ -911,5 +953,17 @@ namespace cpplib {
 			}
 			cps.resize(write_idx);
 		}
+    private:
+        template<class Fn>
+        static void RunFindCPTasks(voronoi::WorkerPool* pool, size_t n, const Fn& fn,
+                                   std::string_view phase) {
+            struct Scratch {};
+            if (pool) {
+                pool->parallel_for<Scratch>(n, [] { return Scratch{}; },
+                    [&](size_t i, Scratch&) { fn(i); }, phase);
+            } else {
+                for (size_t i=0; i<n; ++i) fn(i);
+            }
+        }
 	};
 }
