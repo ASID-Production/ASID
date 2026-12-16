@@ -14,7 +14,7 @@ struct JunctionQemSymmetryOperation {
 
 namespace junction_qem_detail {
 
-template<bool Faces=false>
+template<bool Faces=false,bool Local=false>
 class JunctionOrbits {
 public:
     JunctionOrbits(const SharedRepairMesh& mesh,std::span<const JunctionQemSymmetryOperation> operations,
@@ -67,7 +67,7 @@ public:
                                                      EdgeKey edge,bool short_only,double length_limit,
                                                      CandidateScratch& scratch) const {
         if constexpr(Faces)if(!faceInterior(round,edge))return {};
-        auto representative=propose(mesh,round,edge,short_only,scratch);
+        auto representative=propose<false,Local>(mesh,round,edge,short_only,scratch);
         if(!representative)return {};
         if constexpr(Faces)if(representative->error>face_tolerance_)return {};
         const auto displacement=representative->point-mesh.positions[representative->keep];
@@ -91,12 +91,16 @@ public:
                 if(duplicate->keep!=keep.vertex||(duplicate->point-point).rSq()>1e-20)return {};
                 continue;
             }
-            if(!std::binary_search(eligible.begin(),eligible.end(),mapped))return {};
+            if constexpr(Local) {
+                const auto& neighbors=round.junctions[mapped.a];
+                if(std::find(neighbors.begin(),neighbors.end(),PeriodicVertexRef{mapped.b,mapped.shift})==neighbors.end())
+                    return {};
+            } else if(!std::binary_search(eligible.begin(),eligible.end(),mapped))return {};
             if constexpr(Faces)if(!faceInterior(round,mapped))return {};
             const double length2=edgeLengthSquared(mesh,mapped);
             if(short_only?length2>=length_limit:length2>length_limit)return {};
             const ImagePlacement placement{keep.vertex,point};
-            auto copy=propose<true>(mesh,round,mapped,short_only,scratch,&placement);
+            auto copy=propose<true,Local>(mesh,round,mapped,short_only,scratch,&placement);
             if(!copy||std::any_of(copy->touched.begin(),copy->touched.end(),[&](auto v) {
                 return std::binary_search(touched.begin(),touched.end(),v);
             }))return {};

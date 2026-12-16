@@ -196,7 +196,7 @@ struct ImagePlacement {
     SurfacePoint point;
 };
 
-template<bool Image=false>
+template<bool Image=false,bool Local=false>
 inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundMesh& round,EdgeKey edge,bool short_only,
                                       CandidateScratch& scratch,const ImagePlacement* placement=nullptr) {
     if(edge.a==edge.b)return {};
@@ -229,7 +229,7 @@ inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundM
         }
         if(kept>1||dropped>1)return {};
         if(kept&&dropped&&t.vertices[keep_at]!=t.vertices[drop_at])return {};
-        if(!Image&&!short_only) {
+        if(!Image&&!Local&&!short_only) {
             const auto plane=round.geometry[id][0]-translation(mesh.cell,t.vertices[at].shift);
             const auto& normal=round.normals[id];
             const double offset=dot(normal,base-plane),slope=dot(normal,vector),weight=round.areas[id];
@@ -252,10 +252,10 @@ inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundM
         return std::binary_search(round.owners[v].begin(),round.owners[v].end(),label);
     };
     if(std::any_of(arcs.begin(),arcs.end(),[&](const Arc& arc){return !inherited(arc.basin);}))return {};
-    const auto optimal=a>1e-30?std::clamp(-b/a,0.,1.):.5;
+    const auto optimal=!Local&&a>1e-30?std::clamp(-b/a,0.,1.):.5;
     const std::array parameters{optimal,.5,0.,1.};
     const bool pin=short_only||(!round.regular[u]&&round.regular[v]);
-    for(size_t i=0;i<(Image||pin?1u:parameters.size());++i) {
+    for(size_t i=0;i<(Image||pin||Local?1u:parameters.size());++i) {
         const double t=pin?0.:parameters[i];
         const auto point=[&] {
             if constexpr(Image)return placement->point;

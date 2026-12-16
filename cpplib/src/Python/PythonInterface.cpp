@@ -1088,14 +1088,15 @@ namespace {
             CrystalBasinOptions options;
             Py_ssize_t threads=1,zero=static_cast<Py_ssize_t>(options.zero_steps),
                 shared=static_cast<Py_ssize_t>(options.shared_steps);
-            int mesh_requested=0,face_qem=0;
+            int mesh_requested=0,face_qem=0,junction_qem=0;
             static const char* names[]={"cell","symm","atoms","h0","h1","threads","first_stage_beta",
-                "first_stage_target_beta","zero_steps","shared_steps","field_tolerance","final_field_tolerance","return_mesh","face_qem",nullptr};
-            if(!PyArg_ParseTupleAndKeywords(args,kwargs,"OOO|$ddnddnndOpp:CalculateBaderBasins",
+                "first_stage_target_beta","zero_steps","shared_steps","field_tolerance","final_field_tolerance","return_mesh","face_qem","junction_qem",nullptr};
+            if(!PyArg_ParseTupleAndKeywords(args,kwargs,"OOO|$ddnddnndOppp:CalculateBaderBasins",
                 const_cast<char**>(names),&cell_arg,&symm_arg,&atoms_arg,&options.h0,&options.h1,&threads,
                 &options.first_stage_beta,&options.first_stage_target_beta,&zero,&shared,&options.field.working,
-                &final_arg,&mesh_requested,&face_qem))return nullptr;
+                &final_arg,&mesh_requested,&face_qem,&junction_qem))return nullptr;
             options.face_qem=face_qem!=0;
+            options.junction_qem=junction_qem!=0;
             const auto positive=[](double x){return std::isfinite(x)&&x>0.;};
             if(!positive(options.h0)||!positive(options.h1)||options.h1>options.h0)
                 invalid_python_input(PyExc_ValueError,"Expected 0 < h1 <= h0");
@@ -1196,7 +1197,7 @@ namespace {
 	static struct PyMethodDef methods[] = {
         {"CalculateBaderBasins",reinterpret_cast<PyCFunction>(reinterpret_cast<void(*)(void)>(calculate_bader_basins)),
           METH_VARARGS|METH_KEYWORDS,"Calculate Bader basin integrals and optionally the periodic mesh.\n"
-          "Set face_qem=True to use QEM for faces in the symmetric shared mesh."},
+          "Set face_qem=True or junction_qem=True to use QEM for faces or junctions, respectively, in the symmetric shared mesh."},
 		{ "GenBonds", python_entry<cpplib_GenBonds>, METH_O, "Generate bond list"},
 		{ "GenBondsEx", python_entry<cpplib_GenBondsEx>, METH_O, "Generate bond list with length"},
 		{ "SearchMain", python_entry<cpplib_SearchMain>, METH_VARARGS, "Compare graph with data"},

@@ -3,7 +3,7 @@
 #include <set>
 
 #include "QtaimRepartition.h"
-#include "QtaimSymmetricJunctionQem.h"
+#include "QtaimLocalJunctionCollapse.h"
 
 namespace cpplib::qtaim {
 namespace symmetric_shared_detail {
@@ -432,7 +432,7 @@ struct SymmetricSharedMeshReport {
 template<class Field>
 SymmetricSharedMeshReport prepareSymmetricSharedMesh(SharedRepairMesh& mesh,std::span<const BasinCenter> centers,
     std::span<const geometry::Symm<double>> operations,double hm,double he,double mean_density,const Field& field,
-    voronoi::WorkerPool* pool=nullptr,bool face_qem=false) {
+    voronoi::WorkerPool* pool=nullptr,bool face_qem=false,bool junction_qem=false) {
     if(!(hm>0.)||!(he>0.)||!(mean_density>0.)||!std::isfinite(hm)||!std::isfinite(he)||!std::isfinite(mean_density))
         throw std::invalid_argument("QTAIM: invalid symmetric shared mesh parameters");
     symmetric_shared_detail::SharedMeshSymmetry symmetry(mesh.cell,centers,operations);
@@ -445,7 +445,9 @@ SymmetricSharedMeshReport prepareSymmetricSharedMesh(SharedRepairMesh& mesh,std:
     repartition_detail::validateBasins(mesh,centers,hm);
     images=symmetry.describe(mesh);
     symmetry.validateTriangles(mesh,images);
-    result.junctions=simplifySymmetricSharedJunctions(mesh,{he},images,pool);
+    result.junctions=junction_qem
+        ? simplifySymmetricSharedJunctions(mesh,{he},images,pool)
+        : junction_qem_detail::simplifyLocalSymmetricJunctions(mesh,he,images);
     repartition_detail::validateBasins(mesh,centers,hm);
     result.refinement=symmetric_shared_detail::refineDensity(mesh,field,
         IndependentDensityRefinement{mean_density,hm}.threshold(hm),symmetry,pool);
