@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <set>
 
 #include "QtaimRepartition.h"
 #include "QtaimSymmetricJunctionQem.h"
@@ -141,6 +142,14 @@ public:
         return result;
     }
 
+    CanonicalInterface mapInterface(size_t op,InterfaceKey key,LatticeShift& rebase) const {
+        const auto a=atomImage(op,{key.a,{}});
+        const auto b=atomImage(op,{key.b,key.shift});
+        const auto mapped=canonicalInterface(a.atom,b.atom,subtractShift(b.shift,a.shift));
+        rebase=subtractShift(mapped.rebase,a.shift);
+        return mapped;
+    }
+
     void validateTriangles(const SharedRepairMesh& mesh,std::span<const JunctionQemSymmetryOperation> images) const {
         std::vector<TriangleKey> triangles;
         triangles.reserve(mesh.triangles.size());
@@ -179,6 +188,159 @@ private:
     std::vector<std::vector<BasinImage>> atom_images_;
     std::vector<std::vector<PeriodicVertexRef>> vertex_images_;
 };
+
+// A worker simplifies one representative interface. Its result is copied
+// to the corresponding periodic symmetry orbit during serial assembly.
+inline JunctionQemReport simplifyLocalFaces(SharedRepairMesh& mesh,double spacing,
+        const SharedMeshSymmetry& symmetry,std::span<const JunctionQemSymmetryOperation> images,
+        voronoi::WorkerPool* pool) {
+    namespace fq=face_qem_detail;
+    const auto start=short_link_detail::Clock::now();
+    struct Placement {
+        size_t operation;
+        LatticeShift rebase;
+        bool reverse;
+    };
+    struct Patch {
+        std::vector<PeriodicVertexRef> refs;
+        std::map<InterfaceKey,Placement> copies;
+        std::vector<Placement> stabilizers;
+        fq::Mesh output;
+        std::vector<fq::Index> origins;
+        fq::Simplifier::ThresholdReport counts;
+    };
+    std::map<InterfaceKey,std::vector<size_t>> faces;
+    std::vector<size_t> first_face(mesh.positions.size(),mesh.triangles.size());
+    std::vector<LatticeShift> first_shift(mesh.positions.size());
+    std::vector<uint8_t> pinned(mesh.positions.size());
+    for(size_t i=0;i<mesh.triangles.size();++i) {
+        const auto& triangle=mesh.triangles[i];
+        faces[triangle.interface].push_back(i);
+        for(auto ref:triangle.vertices) {
+            if(first_face[ref.vertex]==mesh.triangles.size()) {
+                first_face[ref.vertex]=i;
+                first_shift[ref.vertex]=ref.shift;
+            } else if(mesh.triangles[first_face[ref.vertex]].interface!=triangle.interface ||
+                      first_shift[ref.vertex]!=ref.shift) {
+                pinned[ref.vertex]=1;
+            }
+        }
+    }
+    for(const auto& edge:mesh.contacts) pinned[edge.a]=pinned[edge.b]=1;
+
+    std::set<InterfaceKey> assigned;
+    std::vector<Patch> patches;
+    std::vector<InterfaceKey> representatives;
+    for(const auto& [key,indices]:faces) {
+        if(assigned.contains(key)) continue;
+        representatives.push_back(key);
+        auto& patch=patches.emplace_back();
+        for(size_t op=0;op<images.size();++op) {
+            LatticeShift rebase;
+            const auto mapped=symmetry.mapInterface(op,key,rebase);
+            const bool reverse=(images[op].fractional_rotation.Det()<0.) !=
+                (mapped.orientation==Orientation::Reverse);
+            const Placement placement{op,rebase,reverse};
+            patch.copies.try_emplace(mapped.key,placement);
+            if(mapped.key==key)patch.stabilizers.push_back(placement);
+            assigned.insert(mapped.key);
+        }
+    }
+
+    const auto transform=[&](Placement p,PeriodicVertexRef ref) {
+        ref=Orbit::image(images[p.operation],ref);
+        ref.shift=add(ref.shift,p.rebase);
+        return ref;
+    };
+    const auto simplify_patch=[&](size_t i) {
+        auto& patch=patches[i];
+        fq::Mesh local{};
+        local.placed=true;
+        std::map<PeriodicVertexRef,fq::Index> local_ids;
+        std::map<std::pair<fq::Index,fq::Index>,size_t> edge_count;
+        std::vector<uint8_t> fixed;
+        for(auto index:faces.at(representatives[i])) {
+            fq::Face face;
+            const auto& triangle=mesh.triangles[index];
+            for(size_t j=0;j<3;++j) {
+                const auto ref=triangle.vertices[j];
+                const auto [it,inserted]=local_ids.try_emplace(ref,static_cast<fq::Index>(patch.refs.size()));
+                if(inserted) {
+                    const auto point=short_link_detail::position(mesh,ref);
+                    patch.refs.push_back(ref);
+                    local.points.push_back({point[0],point[1],point[2]});
+                    fixed.push_back(pinned[ref.vertex]);
+                }
+                face.v[j]=it->second;
+            }
+            for(size_t j=0;j<3;++j) {
+                const auto [a,b]=std::minmax(face.v[j],face.v[(j+1)%3]);
+                ++edge_count[{a,b}];
+            }
+            local.faces.push_back(face);
+        }
+        for(const auto& [edge,count]:edge_count)
+            if(count==1)fixed[edge.first]=fixed[edge.second]=1;
+
+        std::vector<std::vector<fq::Index>> stabilizers;
+        for(auto placement:patch.stabilizers) {
+            std::vector<fq::Index> map;
+            bool identity=true;
+            for(size_t j=0;j<patch.refs.size();++j) {
+                const auto found=local_ids.find(transform(placement,patch.refs[j]));
+                if(found==local_ids.end())throw std::invalid_argument("QTAIM: local face symmetry map is incomplete");
+                identity &= found->second==j;
+                map.push_back(found->second);
+            }
+            if(!identity)stabilizers.push_back(std::move(map));
+        }
+        fq::Simplifier simplifier(local,fixed,false,spacing);
+        patch.counts=simplifier.runThreshold(0,100,stabilizers);
+        patch.output=simplifier.extract(patch.origins);
+    };
+    if(pool) {
+        struct Scratch {};
+        pool->parallel_for<Scratch,true>(patches.size(),[] {return Scratch{};},
+            [&](size_t i,Scratch&) {simplify_patch(i);},"qtaim.local-faces");
+    } else {
+        for(size_t i=0;i<patches.size();++i)simplify_patch(i);
+    }
+    SharedRepairMesh next{mesh.cell};
+    next.positions=mesh.positions;
+    next.memberships=mesh.memberships;
+    next.contacts=mesh.contacts;
+    next.triangles.reserve(mesh.triangles.size());
+    JunctionQemReport report;
+    for(const auto& patch:patches) {
+        report.rounds=std::max(report.rounds,patch.counts.passes);
+        report.round_limit_reached |= patch.counts.passLimitReached;
+        report.collapses+=patch.counts.collapses*patch.copies.size();
+        report.candidates+=patch.counts.candidates;
+        for(const auto& [key,placement]:patch.copies) {
+            const auto rotation=mesh.cell.fracToCart()*images[placement.operation].fractional_rotation*
+                mesh.cell.cartToFrac();
+            std::vector<PeriodicVertexRef> refs;
+            refs.reserve(patch.origins.size());
+            for(size_t j=0;j<patch.origins.size();++j) {
+                const auto old=patch.refs[patch.origins[j]];
+                const auto ref=transform(placement,old);
+                refs.push_back(ref);
+                const auto& point=patch.output.points[j];
+                const auto delta=SurfacePoint{point.x,point.y,point.z}-short_link_detail::position(mesh,old);
+                next.positions[ref.vertex]=mesh.positions[ref.vertex]+rotation*delta;
+            }
+            for(const auto& face:patch.output.faces) {
+                std::array<PeriodicVertexRef,3> vertices{refs[face.v[0]],refs[face.v[1]],refs[face.v[2]]};
+                if(placement.reverse)std::swap(vertices[1],vertices[2]);
+                next.triangles.push_back({key,vertices});
+            }
+        }
+    }
+    junction_qem_detail::compactMesh(next,nullptr);
+    mesh=std::move(next);
+    report.qem_seconds=short_link_detail::seconds(start);
+    return report;
+}
 
 template<class Field>
 shared_stage_detail::DensityRefinementReport refineDensity(SharedRepairMesh& mesh,const Field& field,
@@ -270,14 +432,16 @@ struct SymmetricSharedMeshReport {
 template<class Field>
 SymmetricSharedMeshReport prepareSymmetricSharedMesh(SharedRepairMesh& mesh,std::span<const BasinCenter> centers,
     std::span<const geometry::Symm<double>> operations,double hm,double he,double mean_density,const Field& field,
-    voronoi::WorkerPool* pool=nullptr) {
+    voronoi::WorkerPool* pool=nullptr,bool face_qem=false) {
     if(!(hm>0.)||!(he>0.)||!(mean_density>0.)||!std::isfinite(hm)||!std::isfinite(he)||!std::isfinite(mean_density))
         throw std::invalid_argument("QTAIM: invalid symmetric shared mesh parameters");
     symmetric_shared_detail::SharedMeshSymmetry symmetry(mesh.cell,centers,operations);
     auto images=symmetry.describe(mesh);
     symmetry.validateTriangles(mesh,images);
     SymmetricSharedMeshReport result;
-    result.faces=simplifySymmetricSharedFaces(mesh,hm,hm/2.,images,pool);
+    result.faces=face_qem
+        ? simplifySymmetricSharedFaces(mesh,hm,hm/2.,images,pool)
+        : symmetric_shared_detail::simplifyLocalFaces(mesh,hm,symmetry,images,pool);
     repartition_detail::validateBasins(mesh,centers,hm);
     images=symmetry.describe(mesh);
     symmetry.validateTriangles(mesh,images);

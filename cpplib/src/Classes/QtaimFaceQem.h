@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <span>
 #include <vector>
+#include <unordered_set>
 namespace cpplib::qtaim::face_qem_detail {
 
 using Index = uint32_t;
@@ -239,16 +240,19 @@ class Simplifier {
         }
         return !(dropPair&&keepPair);
     }
+    template<bool UpdateQem=true>
     void collapse(const Candidate& e) {
         Vertex& u=vertices[e.keep];
         Vertex& v=vertices[e.drop];
         const auto displacement=periodic(v.p-u.p);
         longestCollapseSquared=std::max(longestCollapseSquared,dot(displacement,displacement));
-        if(!collapsingShortEdges) {
-            Quadric q;
-            q.addInFrame(u.q,periodic(e.p-u.p));
-            q.addInFrame(v.q,periodic(e.p-v.p));
-            u.q=q;
+        if constexpr(UpdateQem) {
+            if(!collapsingShortEdges) {
+                Quadric q;
+                q.addInFrame(u.q,periodic(e.p-u.p));
+                q.addInFrame(v.q,periodic(e.p-v.p));
+                u.q=q;
+            }
         }
         u.p=e.p;
         v.active=false;
@@ -267,22 +271,24 @@ class Simplifier {
                                          [&](Index i){return !alive[i];}),mergedFaces.end());
         u.faces.swap(mergedFaces);
         v.faces.clear();
-        touched.clear();
-        ++generation;
-        auto mark=[&](Index i) {
-            if(touchedAt[i]!=generation&&vertices[i].active) {
-                touchedAt[i]=generation;
-                touched.push_back(i);
-                ++vertices[i].revision;
-            }
-        };
-        mark(e.keep);
-        for(Index i:keepNeighbors) mark(i);
-        for(Index i:dropNeighbors) mark(i);
-        for(Index a:touched) {
-            gather(a,neighbors);
-            for(Index b:neighbors) if(a<b||touchedAt[b]!=generation) {
-                push(std::min(a,b),std::max(a,b));
+        if constexpr (UpdateQem) {
+            touched.clear();
+            ++generation;
+            auto mark=[&](Index i) {
+                if(touchedAt[i]!=generation&&vertices[i].active) {
+                    touchedAt[i]=generation;
+                    touched.push_back(i);
+                    ++vertices[i].revision;
+                }
+            };
+            mark(e.keep);
+            for(Index i:keepNeighbors) mark(i);
+            for(Index i:dropNeighbors) mark(i);
+            for(Index a:touched) {
+                gather(a,neighbors);
+                for(Index b:neighbors) if(a<b||touchedAt[b]!=generation) {
+                    push(std::min(a,b),std::max(a,b));
+                }
             }
         }
     }
@@ -387,6 +393,107 @@ public:
             collapse(e);
         }
     }
+    struct ThresholdReport {
+        size_t passes=0, candidates=0, collapses=0;
+        bool passLimitReached=false;
+    };
+
+    // An edge keeps its vertex IDs until either endpoint is removed. New edges
+    // created at the survivor are appended for the next sweep.
+    ThresholdReport runThreshold(Index target=0,size_t max_passes=100,
+                                 std::span<const std::vector<Index>> symmetry={}) {
+        cleanShortEdges();
+        struct Edge {Index a,b;};
+        const auto key=[](Edge edge) {
+            return (uint64_t{edge.a} << 32) | edge.b;
+        };
+        std::vector<Edge> edges;
+        edges.reserve(faces.size()*3/2);
+        std::unordered_set<uint64_t> listed;
+        listed.reserve(edges.capacity());
+        const auto attach=[&](Index a,Index b) {
+            const Edge edge{std::min(a,b),std::max(a,b)};
+            if(listed.insert(key(edge)).second) edges.push_back(edge);
+        };
+        for(const auto& face:faces)
+            for(size_t j=0;j<3;++j) attach(face.v[j],face.v[(j+1)%3]);
+
+        const auto present=[&](Edge edge) {
+            return vertices[edge.a].active && vertices[edge.b].active &&
+                std::any_of(vertices[edge.a].faces.begin(),vertices[edge.a].faces.end(),
+                    [&](Index face) {return alive[face] && contains(faces[face],edge.b);});
+        };
+        // A self-symmetry of this face must be applied to all its copies
+        // before any edge in the group changes the local mesh.
+        std::vector<Candidate> group;
+        group.reserve(1+symmetry.size());
+        std::vector<size_t> touched_by(symmetry.empty()?0:vertices.size());
+        size_t attempt=0;
+        const auto append=[&](Index keep,Index drop) {
+            for(const auto& item:group) {
+                if(item.keep==keep&&item.drop==drop) return true;
+                if(item.keep==drop&&item.drop==keep) return false;
+            }
+            const auto& u=vertices[keep];
+            const auto& v=vertices[drop];
+            if(!u.active||!v.active||v.pinned) return false;
+            const auto displacement=periodic(v.p-u.p);
+            if(dot(displacement,displacement)>maxCollapseLengthSquared) return false;
+            const auto point=u.pinned ? u.p : wrap(u.p+displacement*.5);
+            const Candidate proposal{0.,point,keep,drop,0,0,false};
+            if(!valid(proposal)) return false;
+            if(!symmetry.empty()) {
+                const auto occupied=[&](Index vertex) {return touched_by[vertex]==attempt;};
+                if(occupied(keep)||occupied(drop)||
+                    std::any_of(keepNeighbors.begin(),keepNeighbors.end(),occupied)||
+                    std::any_of(dropNeighbors.begin(),dropNeighbors.end(),occupied))return false;
+                touched_by[keep]=touched_by[drop]=attempt;
+                for(auto vertex:keepNeighbors)touched_by[vertex]=attempt;
+                for(auto vertex:dropNeighbors)touched_by[vertex]=attempt;
+            }
+            group.push_back(proposal);
+            return true;
+        };
+        ThresholdReport report;
+        for(size_t pass=0;pass<max_passes && remaining>target;++pass) {
+            const auto before=report.collapses;
+            const size_t count=edges.size();
+            for(size_t i=0;i<count && remaining>target;++i) {
+                const auto edge=edges[i];
+                if(!vertices[edge.a].active || !vertices[edge.b].active) continue;
+                Index keep=edge.a,drop=edge.b;
+                if(vertices[drop].pinned) std::swap(keep,drop);
+                if(vertices[drop].pinned) continue;
+                const auto& u=vertices[keep];
+                const auto displacement=periodic(vertices[drop].p-u.p);
+                if(dot(displacement,displacement)>maxCollapseLengthSquared || !present(edge)) continue;
+
+                ++report.candidates;
+                ++attempt;
+                group.clear();
+                if(!append(keep,drop)) continue;
+                if(!std::all_of(symmetry.begin(),symmetry.end(),[&](const auto& map) {
+                    return append(map[keep],map[drop]);
+                })) continue;
+                for(const auto& proposal:group) collapse<false>(proposal);
+                report.collapses+=group.size();
+                for(const auto& proposal:group) {
+                    gather(proposal.keep,neighbors);
+                    for(Index neighbor:neighbors) attach(proposal.keep,neighbor);
+                }
+            }
+            if(report.collapses==before) break;
+            ++report.passes;
+            report.passLimitReached=pass+1==max_passes && remaining>target;
+            std::erase_if(edges,[&](Edge edge) {
+                if(present(edge)) return false;
+                listed.erase(key(edge));
+                return true;
+            });
+        }
+        return report;
+    }
+
     double longestCollapse() const { return std::sqrt(longestCollapseSquared); }
     size_t shortEdgeCollapseCount() const { return shortEdgeCollapses; }
     void print() const {
