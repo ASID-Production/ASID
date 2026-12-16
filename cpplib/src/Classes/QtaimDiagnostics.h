@@ -135,8 +135,8 @@ TraceResult traceGradient(const Field& field, const Point& start,
         if (!std::isfinite(v.val)) return Evaluation::NonFinite;
         for (int i = 0; i < 3; ++i)
             if (!std::isfinite(v.grad[i])) return Evaluation::NonFinite;
-        for (int i = 0; i < 9; ++i)
-            if (!std::isfinite(v.hess[i])) return Evaluation::NonFinite;
+        for (double value : v.hess.upper)
+            if (!std::isfinite(value)) return Evaluation::NonFinite;
         const auto norm = std::hypot(v.grad[0], v.grad[1], v.grad[2]);
         if (!std::isfinite(norm)) return Evaluation::NonFinite;
         if (norm <= o.gradient_floor) return Evaluation::Stationary;

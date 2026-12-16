@@ -40,13 +40,47 @@
 
 namespace cpplib {
 
+    struct SymmetricHessian {
+        using Matrix = geometry::Matrix<double>;
+        using Point = geometry::Point<double>;
+
+        // Upper triangle in row order: xx, xy, xz, yy, yz, zz.
+        std::array<double, 6> upper{};
+
+        constexpr double& El(size_t i, size_t j) noexcept {
+            return upper[index(i, j)];
+        }
+        constexpr double El(size_t i, size_t j) const noexcept {
+            return upper[index(i, j)];
+        }
+
+        Point operator*(const Point& point) const noexcept {
+            const auto dot = [&](double x, double y, double z) {
+                return std::fma(x, point[0], std::fma(y, point[1], z * point[2]));
+            };
+            const auto& [xx, xy, xz, yy, yz, zz] = upper;
+            return {dot(xx, xy, xz), dot(xy, yy, yz), dot(xz, yz, zz)};
+        }
+
+        Matrix::EigenType EigenvaluesAndVectors() const noexcept {
+            const auto& [xx, xy, xz, yy, yz, zz] = upper;
+            return Matrix(Matrix::array_type{xx, xy, xz, xy, yy, yz, xz, yz, zz}).EigenvaluesAndVectors();
+        }
+
+    private:
+        static constexpr size_t index(size_t i, size_t j) noexcept {
+            if (i > j) std::swap(i, j);
+            return i == 0 ? j : i + j + 1;
+        }
+    };
+
     // Value and Cartesian derivatives in the supplied coordinate/density units.
     // No physical-unit conversion is performed; see docs/QTAIM_CONTRACT.md.
     // DensityParser converts ED.txt to A and electrons/A^3 before construction.
 	struct TripleDouble {
 		using value_type = double;
 		using grad_type = geometry::Point<value_type>;
-		using hess_type = geometry::Matrix<value_type>;
+		using hess_type = SymmetricHessian;
 
 		value_type val = 0.0;
 		grad_type grad = {};
@@ -61,8 +95,8 @@ namespace cpplib {
 			for (size_t i = 0; i < 3; ++i) {
 				grad[i] += other.grad[i];
 			}
-			for (size_t i = 0; i < 9; ++i) {
-				hess[i] += other.hess[i];
+			for (size_t i = 0; i < hess.upper.size(); ++i) {
+				hess.upper[i] += other.hess.upper[i];
 			}
 			return *this;
 		}
@@ -73,8 +107,8 @@ namespace cpplib {
 			for (size_t i = 0; i < 3; ++i) {
 				result.grad[i] = a.grad[i] + b.grad[i];
 			}
-			for (size_t i = 0; i < 9; ++i) {
-				result.hess[i] = a.hess[i] + b.hess[i];
+			for (size_t i = 0; i < result.hess.upper.size(); ++i) {
+				result.hess.upper[i] = a.hess.upper[i] + b.hess.upper[i];
 			}
 			return result;
 		}
@@ -124,6 +158,7 @@ namespace cpplib {
             r_max_ = knots.back();
             std::copy(knots.begin(), knots.end(), knots_.begin());
             std::fill(knots_.begin() + knots.size(), knots_.end(), 0.0);
+            buildIntervalLookup();
 
 			// Fixed compile-time dimensions for stack allocations
 			constexpr size_t n_max = SIZE + 1;
@@ -218,6 +253,7 @@ namespace cpplib {
 		/// @param phi returns value of spline at r
 		/// @param dphi returns value of 1-st derivative of spline at r
 		/// @param ddphi returns value of 2-nd derivative of spline at r
+		template<bool indexed = false>
 		void eval(value_type r, value_type& phi, value_type& dphi, value_type& ddphi) const {
             if (m_ == 0 || r > radius()) {
                 phi = dphi = ddphi = 0;
@@ -228,7 +264,7 @@ namespace cpplib {
                 dphi = ddphi = 0;
                 return;
             }
-            const auto idx = find_active_spline(r);
+            const auto idx = find_active_spline<indexed>(r);
 
 			const auto a = a_[idx];
 			const auto b = b_[idx];
@@ -238,9 +274,15 @@ namespace cpplib {
 
 			// Horner's method for stable evaluation
 			phi = std::fma(std::fma(std::fma(dr, a, b), dr, c), dr, d);
-			dphi = std::fma(std::fma(3.0 * dr, a, 2.0 * b), dr, c);
+			dphi = firstDerivative(dr, a, b, c);
 			ddphi = std::fma(6.0 * dr, a, 2.0 * b);
 		}
+
+        value_type derivative(value_type r) const {
+            if (m_ == 0 || r < r0() || r > radius()) return 0;
+            const auto idx = find_active_spline(r);
+            return firstDerivative(r - knots_[idx], a_[idx], b_[idx], c_[idx]);
+        }
 
         value_type value(value_type r) const {
             if(m_==0||r>radius())return 0.;
@@ -286,11 +328,44 @@ namespace cpplib {
         }
 
 	private:
+        static value_type firstDerivative(value_type dr, value_type a, value_type b, value_type c) {
+            return std::fma(std::fma(3.0 * dr, a, 2.0 * b), dr, c);
+        }
+
+        static constexpr size_t interval_bins = 1024;
+
+        void buildIntervalLookup() {
+            interval_scale_ = 0;
+            if (m_ <= 1 || m_ > std::numeric_limits<uint16_t>::max()) return;
+            const auto scale = interval_bins / r_max_;
+            if (!std::isfinite(scale)) return;
+
+            // Store the interval at the midpoint of each uniform radius bin.
+            // Advance through the actual (possibly nonuniform) knots just once.
+            size_t interval = 0;
+            for (size_t bin = 0; bin < interval_bins; ++bin) {
+                const auto midpoint = r_max_ * ((bin + 0.5) / interval_bins);
+                while (interval + 1 < m_ && knots_[interval + 1] <= midpoint)
+                    ++interval;
+                interval_lookup_[bin] = static_cast<uint16_t>(interval);
+            }
+            interval_scale_ = scale;
+        }
+
+        template<bool indexed = false>
         size_t find_active_spline(value_type r) const {
             // Use the first interval at/below its node; use the last
             // polynomial at the endpoint. Interior queries use their actual knots.
-            if (r <= knots_[0]) return 0;
+            if (!(r > knots_[0])) return 0;
             if (r >= r_max_) return m_ - 1;
+            if constexpr (indexed) {
+                const auto bin = r * interval_scale_;
+                if (bin >= 0 && bin < interval_bins) {
+                    const auto candidate = interval_lookup_[static_cast<size_t>(bin)];
+                    if (knots_[candidate] <= r && r < knots_[candidate + 1])
+                        return candidate;
+                }
+            }
             return static_cast<size_t>(std::upper_bound(knots_.begin(), knots_.begin()+m_+1, r)
                                        - knots_.begin() - 1);
         }
@@ -303,6 +378,8 @@ namespace cpplib {
 
 		value_type r_max_ = 0; // x = knot[last]
 		size_t m_ = 0; // Precalculated active intervals count to optimize hot path
+        value_type interval_scale_ = 0;
+        std::array<uint16_t, interval_bins> interval_lookup_{};
 	};
 
 	class RadialSpline {
@@ -320,7 +397,15 @@ namespace cpplib {
 		TripleDouble evaluate(const PointType& x_minus_c) const {
 			return evaluateWithRadius(x_minus_c,std::hypot(x_minus_c[0],x_minus_c[1],x_minus_c[2]));
 		}
+        PointType gradientWithRadius(const PointType& displacement, value_type r) const {
+            if (r == 0 || r < spline.r0() || r > spline.radius()) return {};
+            const auto dphi = spline.derivative(r);
+            const auto u = displacement / r;
+            return {dphi * u[0], dphi * u[1], dphi * u[2]};
+        }
+
 		// Use a radius already computed from this displacement.
+		template<bool indexed = false>
 		TripleDouble evaluateWithRadius(const PointType& x_minus_c,value_type r) const {
 			if (r > spline.radius()) {
 				return TripleDouble{}; // Return zero-initialized struct
@@ -328,7 +413,7 @@ namespace cpplib {
 			value_type phi;
 			value_type dphi;
 			value_type ddphi;
-			spline.eval(r, phi, dphi, ddphi);
+			spline.eval<indexed>(r, phi, dphi, ddphi);
 
 			TripleDouble result(phi);
 
@@ -336,19 +421,20 @@ namespace cpplib {
             // contributions are still accumulated by the caller.
             if (r < spline.r0()) return result;
             if (r == 0) {
-                for (size_t i = 0; i < 3; ++i) result.hess.El(i,i) = ddphi;
+                result.hess.upper = {ddphi, 0, 0, ddphi, 0, ddphi};
                 return result;
             }
             // Unit-vector form avoids 1/r^2 overflow. There is no epsilon sphere:
             // every positive radius uses the radial derivatives of the same spline.
             const auto u = x_minus_c / r;
             const auto tangential = dphi / r;
-            for (size_t i = 0; i < 3; ++i) {
-                result.grad[i] = dphi * u[i];
-                for (size_t j = 0; j < 3; ++j)
-                    result.hess.El(i,j) = (ddphi - tangential) * u[i] * u[j];
-                result.hess.El(i,i) += tangential;
-            }
+            const auto radial_minus_tangential = ddphi - tangential;
+            const auto x = radial_minus_tangential * u[0];
+            const auto y = radial_minus_tangential * u[1];
+            const auto z = radial_minus_tangential * u[2];
+            result.grad = {dphi * u[0], dphi * u[1], dphi * u[2]};
+            result.hess.upper = {x*u[0] + tangential, x*u[1], x*u[2],
+                                 y*u[1] + tangential, y*u[2], z*u[2] + tangential};
 			return result;
 		}
 

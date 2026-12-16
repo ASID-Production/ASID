@@ -105,13 +105,15 @@ inline double dot(const SurfacePoint& a,const SurfacePoint& b) {return SurfacePo
 inline SurfacePoint cross(const SurfacePoint& a,const SurfacePoint& b) {return SurfacePoint::Vector(a,b);}
 inline bool exact(const SurfacePoint& a,const SurfacePoint& b) {return a.a==b.a;}
 inline double matrixScale(const Matrix& h) {double s=0;for(size_t i=0;i<9;++i)s=std::max(s,std::abs(h[i]));return s;}
+inline double matrixScale(const SymmetricHessian& h) {
+    double scale = 0;
+    for (double value : h.upper) scale = std::max(scale, std::abs(value));
+    return scale;
+}
 inline bool finite(const TripleDouble& f) {
     if(!std::isfinite(f.val)) return false;
     for(size_t i=0;i<3;++i) if(!std::isfinite(f.grad[i])) return false;
-    const double scale=matrixScale(f.hess);
-    for(size_t i=0;i<9;++i) if(!std::isfinite(f.hess[i])) return false;
-    for(size_t i=0;i<3;++i) for(size_t j=i+1;j<3;++j)
-        if(std::abs(f.hess.El(i,j)-f.hess.El(j,i))>1e-10*scale) return false;
+    for(double value : f.hess.upper) if(!std::isfinite(value)) return false;
     return true;
 }
 struct View {

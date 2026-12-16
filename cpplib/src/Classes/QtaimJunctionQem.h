@@ -98,23 +98,22 @@ inline RoundMesh describe(const SharedRepairMesh& mesh,bool allow_zero_area) {
     return round;
 }
 
-struct ExteriorSide {
-    StableAtomId basin;
-    PeriodicVertexRef a,b;
-    auto operator<=>(const ExteriorSide&) const=default;
-};
-
 struct Arc {
     BasinImage basin;
     PeriodicVertexRef from,to;
     auto operator<=>(const Arc&) const=default;
 };
 
+// Temporary storage lives for one simplify call and belongs to one worker.
+struct CandidateScratch {
+    std::vector<Arc> arcs;
+    std::vector<SurfaceIndex> orbit_touched;
+};
+
 struct Replacement {
     size_t index;
     SharedRepairTriangle triangle;
     std::array<PeriodicVertexRef,3> ordered;
-    bool reverse;
 };
 
 struct Proposal {
@@ -129,25 +128,21 @@ struct Proposal {
     std::vector<EdgeKey> junction_contacts;
 };
 
-inline void sides(const SharedRepairTriangle& triangle,SurfaceIndex u,SurfaceIndex v,
-                  std::vector<ExteriorSide>& exterior,std::vector<Arc>* arcs=nullptr) {
-    for(bool reverse:{false,true}) {
-        auto refs=triangle.vertices;
-        const auto atom=reverse?triangle.interface.b:triangle.interface.a;
-        if(reverse) {
-            std::swap(refs[1],refs[2]);
-            for(auto& r:refs)r.shift=subtractShift(r.shift,triangle.interface.shift);
-        }
-        for(size_t k=0;k<3;++k) {
-            const auto a=refs[k],b=refs[(k+1)%3];
-            if(a.vertex!=u&&a.vertex!=v&&b.vertex!=u&&b.vertex!=v)
-                exterior.push_back({atom,a,b});
-            if(arcs&&a.vertex==u)
-                arcs->push_back({{atom,subtractShift({},a.shift)},
-                    {b.vertex,subtractShift(b.shift,a.shift)},
-                    {refs[(k+2)%3].vertex,subtractShift(refs[(k+2)%3].shift,a.shift)}});
-        }
-    }
+inline void appendArcs(const SharedRepairTriangle& triangle,size_t keep_at,std::vector<Arc>& arcs) {
+    const auto a=triangle.vertices[keep_at];
+    const auto b=triangle.vertices[(keep_at+1)%3];
+    const auto c=triangle.vertices[(keep_at+2)%3];
+    const auto append=[&](StableAtomId atom,PeriodicVertexRef center,PeriodicVertexRef from,PeriodicVertexRef to) {
+        arcs.push_back({{atom,subtractShift({},center.shift)},
+                        {from.vertex,subtractShift(from.shift,center.shift)},
+                        {to.vertex,subtractShift(to.shift,center.shift)}});
+    };
+    append(triangle.interface.a,a,b,c);
+    const auto rebase=[&](PeriodicVertexRef ref) {
+        ref.shift=subtractShift(ref.shift,triangle.interface.shift);
+        return ref;
+    };
+    append(triangle.interface.b,rebase(a),rebase(c),rebase(b));
 }
 
 inline bool validFans(std::vector<Arc>& arcs) {
@@ -174,26 +169,13 @@ inline bool validFans(std::vector<Arc>& arcs) {
     return owners>=2;
 }
 
-inline void cancelDuplicates(std::vector<Replacement>& replacements) {
-    const auto compare=[](const Replacement& a,const Replacement& b) {
+inline bool sortDistinctReplacements(std::vector<Replacement>& replacements) {
+    std::sort(replacements.begin(),replacements.end(),[](const Replacement& a,const Replacement& b) {
         return std::tie(a.triangle.interface,a.ordered,a.index)<std::tie(b.triangle.interface,b.ordered,b.index);
-    };
-    std::sort(replacements.begin(),replacements.end(),compare);
-    size_t n=0;
-    for(size_t i=0;i<replacements.size();) {
-        size_t j=i;
-        std::ptrdiff_t positive=0;
-        std::array<size_t,2> first{replacements.size(),replacements.size()};
-        do {
-            const bool reverse=replacements[j].reverse;
-            positive+=reverse?-1:1;
-            first[reverse]=std::min(first[reverse],j++);
-        }while(j<replacements.size()&&replacements[j].ordered==replacements[i].ordered&&
-               replacements[j].triangle.interface==replacements[i].triangle.interface);
-        if(positive)replacements[n++]=replacements[first[positive<0]];
-        i=j;
-    }
-    replacements.resize(n);
+    });
+    return std::adjacent_find(replacements.begin(),replacements.end(),[](const Replacement& a,const Replacement& b) {
+        return a.triangle.interface==b.triangle.interface&&a.ordered==b.ordered;
+    })==replacements.end();
 }
 
 inline bool movesSafely(const SharedRepairMesh& mesh,const RoundMesh& round,const Proposal& proposal,
@@ -214,9 +196,9 @@ struct ImagePlacement {
     SurfacePoint point;
 };
 
-template<bool Image=false>
+template<bool Image=false,bool Local=false>
 inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundMesh& round,EdgeKey edge,bool short_only,
-                                      const ImagePlacement* placement=nullptr) {
+                                      CandidateScratch& scratch,const ImagePlacement* placement=nullptr) {
     if(edge.a==edge.b)return {};
     Proposal candidate{edge,edge.a,edge.b,edge.shift,mesh.positions[edge.a]};
     const bool reverse=[&] {
@@ -232,8 +214,8 @@ inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundM
     const auto vector=position(mesh,{v,candidate.shift})-base;
     std::set_union(round.rings[u].begin(),round.rings[u].end(),round.rings[v].begin(),round.rings[v].end(),
                    std::back_inserter(candidate.affected));
-    std::vector<ExteriorSide> before,after;
-    std::vector<Arc> arcs;
+    auto& arcs=scratch.arcs;
+    arcs.clear();
     double a=0.,b=0.,c=0.,weights=0.;
     for(size_t id:candidate.affected) {
         const auto& original=mesh.triangles[id];
@@ -247,35 +229,33 @@ inline std::optional<Proposal> propose(const SharedRepairMesh& mesh,const RoundM
         }
         if(kept>1||dropped>1)return {};
         if(kept&&dropped&&t.vertices[keep_at]!=t.vertices[drop_at])return {};
-        if(!Image&&!short_only) {
+        if(!Image&&!Local&&!short_only) {
             const auto plane=round.geometry[id][0]-translation(mesh.cell,t.vertices[at].shift);
             const auto& normal=round.normals[id];
             const double offset=dot(normal,base-plane),slope=dot(normal,vector),weight=round.areas[id];
             a+=weight*slope*slope;b+=weight*offset*slope;c+=weight*offset*offset;weights+=weight;
         }
-        sides(original,u,v,before);
+        // The triangle spanning the collapsed edge has no exterior side.
         if(kept&&dropped)continue;
         auto ordered=t.vertices;
-        const auto& r=t.vertices;
-        const bool reverse=((r[0]>r[1])+(r[0]>r[2])+(r[1]>r[2]))%2;
         std::sort(ordered.begin(),ordered.end());
-        candidate.replacements.push_back({id,t,ordered,reverse});
+        candidate.replacements.push_back({id,t,ordered});
+        appendArcs(t,at,arcs);
     }
-    cancelDuplicates(candidate.replacements);
-    for(const auto& item:candidate.replacements)sides(item.triangle,u,v,after,&arcs);
-    std::sort(before.begin(),before.end());
-    std::sort(after.begin(),after.end());
-    if(before!=after||!validFans(arcs))return {};
+    // A surviving triangle has one exterior side per orientation. Replacing
+    // its incident vertex preserves these sides, so dropping any duplicate
+    // would remove a side from the exterior multiset.
+    if(!sortDistinctReplacements(candidate.replacements)||!validFans(arcs))return {};
     const auto inherited=[&](BasinImage label) {
         if(std::binary_search(round.owners[u].begin(),round.owners[u].end(),label))return true;
         label.shift=subtractShift(label.shift,candidate.shift);
         return std::binary_search(round.owners[v].begin(),round.owners[v].end(),label);
     };
     if(std::any_of(arcs.begin(),arcs.end(),[&](const Arc& arc){return !inherited(arc.basin);}))return {};
-    const auto optimal=a>1e-30?std::clamp(-b/a,0.,1.):.5;
+    const auto optimal=!Local&&a>1e-30?std::clamp(-b/a,0.,1.):.5;
     const std::array parameters{optimal,.5,0.,1.};
     const bool pin=short_only||(!round.regular[u]&&round.regular[v]);
-    for(size_t i=0;i<(Image||pin?1u:parameters.size());++i) {
+    for(size_t i=0;i<(Image||pin||Local?1u:parameters.size());++i) {
         const double t=pin?0.:parameters[i];
         const auto point=[&] {
             if constexpr(Image)return placement->point;
@@ -367,6 +347,7 @@ inline JunctionQemReport simplify(SharedRepairMesh& mesh,const JunctionQemOption
     }
     struct CandidateEdge {EdgeKey edge;double length2;};
     const double limit=options.spacing*options.spacing;
+    std::vector<CandidateScratch> scratch(pool ? pool->size() : 1);
     const auto run=[&](bool short_only) {
         for(size_t iteration=0;iteration<options.max_rounds;++iteration) {
             const auto round=describe(mesh,short_only);
@@ -383,11 +364,19 @@ inline JunctionQemReport simplify(SharedRepairMesh& mesh,const JunctionQemOption
             if(eligible.empty())break;
             if(!short_only)report.candidates+=eligible.size();
             std::vector<std::optional<Candidate>> proposals(eligible.size());
-            relaxation_detail::parallel(pool,eligible.size(),[&](size_t i,auto&) {
+            const auto evaluate=[&](size_t i,CandidateScratch& local) {
                 if constexpr(symmetric)
-                    proposals[i]=symmetry.proposeOrbit(mesh,round,eligible[i].edge,short_only,length_limit);
-                else proposals[i]=propose(mesh,round,eligible[i].edge,short_only);
-            },"qtaim.junction-qem.candidates");
+                    proposals[i]=symmetry.proposeOrbit(mesh,round,eligible[i].edge,short_only,length_limit,local);
+                else proposals[i]=propose(mesh,round,eligible[i].edge,short_only,local);
+            };
+            if(pool) {
+                pool->parallel_for<CandidateScratch*>(eligible.size(),
+                    [&](voronoi::WorkerContext& context) {return &scratch[context.index];},
+                    [&](size_t i,CandidateScratch* local) {evaluate(i,*local);},
+                    "qtaim.junction-qem.candidates");
+            } else {
+                for(size_t i=0;i<eligible.size();++i)evaluate(i,scratch.front());
+            }
             std::vector<size_t> order;
             for(size_t i=0;i<eligible.size();++i)if(proposals[i])order.push_back(i);
             std::sort(order.begin(),order.end(),[&](size_t a,size_t b) {

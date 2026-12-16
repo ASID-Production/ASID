@@ -46,6 +46,7 @@
 #include "../Classes/Reader.h"
 #include "../Classes/Splines.h"
 #include "../Classes/Voronoi.h"
+#include "../Classes/WorkerPool.h"
 
 namespace cpplib {
 	class ElectronDensity;
@@ -392,18 +393,19 @@ namespace cpplib {
         // Read-only sum over a prepared spatial neighborhood, in native units.
         // The caller must supply complete image/support coverage. This function
         // neither wraps the query by PBC nor creates missing periodic images.
+        // QTAIM diagnostics keep the robust reference radius. FindCP also
+        // has a fast path for ordinary Cartesian displacements.
+        template<bool fast_radius = false>
 		static TripleDouble CalculateEDinPoint(PointType point, const PointsSoA<value_type>& psoa,
 											   const std::vector<RadialSpline>& splines) {
 			TripleDouble result;
 
-			psoa.forEachNeighborCell(point, [&](uint32_t cell) {
-				for (uint32_t idx = psoa.offset_sh[cell]; idx < psoa.offset_sh[cell + 1]; ++idx) {
-					const uint32_t atom = psoa.ids_sh[idx];
-					const PointType delta(point[0] - psoa.x[atom],
-						point[1] - psoa.y[atom], point[2] - psoa.z[atom]);
-					result += splines[psoa.spline_ids[atom]].evaluate(delta);
-				}
-			});
+            forEachDensityProfile(point, psoa, splines, [&](const auto& spline, const PointType& delta) {
+                if constexpr (fast_radius)
+                    result += spline.template evaluateWithRadius<true>(delta, FindCPRadius(delta, spline));
+                else
+                    result += spline.evaluate(delta);
+            });
 
 			return result;
 		}
@@ -427,42 +429,74 @@ namespace cpplib {
 			const std::vector<RadialSpline>& splines) const
 		{
 			auto shift_pos = GradientPathInitVector(step_length);
-			PointType next_pos = pos_ + shift_pos;
-			PointType next_neg = pos_ - shift_pos;
-			CriticalPoint cp_pos(TYPE::B, next_pos);
-			CriticalPoint cp_neg(TYPE::B, next_neg);
-			cp_pos.value_ = CalculateEDinPoint(next_pos, psoa, splines);
-			cp_neg.value_ = CalculateEDinPoint(next_neg, psoa, splines);
-			return std::make_pair(cp_pos.SinglePath<step_length>(psoa, splines),
-								  cp_neg.SinglePath<step_length>(psoa, splines));
-		}
+            return std::make_pair(SinglePath<step_length>(pos_ + shift_pos, psoa, splines),
+                                  SinglePath<step_length>(pos_ - shift_pos, psoa, splines));
+        }
 
-		template<value_type step_length>
-		std::vector<PointType> SinglePath(const PointsSoA<value_type>& psoa,
-										  const std::vector<RadialSpline>& splines) {
-			static_assert(step_length <= 5.0);
-			constexpr size_t max_step = 5 / step_length - 1;
+    private:
+        static value_type FindCPRadius(const PointType& delta, const RadialSpline& radial) {
+            const auto squared = delta.rSq();
+            // The fast branch keeps squares far from underflow and overflow.
+            if (squared >= 1e-280 && squared <= 1e280) {
+                const auto r = std::sqrt(squared);
+                const auto margin = 8 * std::numeric_limits<value_type>::epsilon() * r;
+                if (std::abs(r - radial.spline.r0()) > margin &&
+                    std::abs(r - radial.spline.radius()) > margin)
+                    return r;
+            }
+            return std::hypot(delta[0], delta[1], delta[2]);
+        }
 
-			std::vector<PointType> ret_val;
-			ret_val.reserve(max_step + 1);
-			ret_val.push_back(pos_);
+        template<class Visitor>
+        static void forEachDensityProfile(PointType point, const PointsSoA<value_type>& psoa,
+                const std::vector<RadialSpline>& splines, Visitor&& visit) {
+            psoa.forEachNeighborCell(point, [&](uint32_t cell) {
+                for (uint32_t idx = psoa.offset_sh[cell]; idx < psoa.offset_sh[cell + 1]; ++idx) {
+                    const uint32_t atom = psoa.ids_sh[idx];
+                    const PointType delta(point[0] - psoa.x[atom],
+                        point[1] - psoa.y[atom], point[2] - psoa.z[atom]);
+                    visit(splines[psoa.spline_ids[atom]], delta);
+                }
+            });
+        }
 
-			for (size_t i = 0; i < max_step; i++)
-			{
-				auto r = value_.grad.r();
-                if (r == 0 || !std::isfinite(r)) break;
-				auto next_point = pos_ + value_.grad * (1 / r) * step_length;
-				auto next_value = CalculateEDinPoint(next_point, psoa, splines);
-				if (PointType::Scalar(value_.grad, next_value.grad) <= 0) {
-					break;
-				}
-				pos_ = next_point;
-				value_ = next_value;
-				ret_val.push_back(pos_);
-			}
-			return ret_val;
-		}
+        static PointType CalculateGradient(PointType point, const PointsSoA<value_type>& psoa,
+                const std::vector<RadialSpline>& splines) {
+            // Restrict the field used for path tracing to a 4 Å neighborhood.
+            constexpr value_type path_cutoff = 4.0;
+            PointType result{};
+            forEachDensityProfile(point, psoa, splines, [&](const auto& spline, const PointType& delta) {
+                const auto r = FindCPRadius(delta, spline);
+                if (r <= path_cutoff)
+                    result += spline.gradientWithRadius(delta, r);
+            });
+            return result;
+        }
 
+        template<value_type step_length>
+        static std::vector<PointType> SinglePath(PointType point, const PointsSoA<value_type>& psoa,
+                const std::vector<RadialSpline>& splines) {
+            static_assert(step_length <= 5.0);
+            constexpr size_t max_step = 5 / step_length - 1;
+            std::vector<PointType> path;
+            path.reserve(max_step + 1);
+            path.push_back(point);
+
+            auto gradient = CalculateGradient(point, psoa, splines);
+            for (size_t i = 0; i < max_step; ++i) {
+                const auto norm = gradient.r();
+                if (norm == 0 || !std::isfinite(norm)) break;
+                const auto next_point = point + gradient * (1 / norm) * step_length;
+                const auto next_gradient = CalculateGradient(next_point, psoa, splines);
+                if (PointType::Scalar(gradient, next_gradient) <= 0) break;
+                point = next_point;
+                gradient = next_gradient;
+                path.push_back(point);
+            }
+            return path;
+        }
+
+    public:
 		PointType NewtonRaphsonPredict() const {
 			const auto& g = value_.grad;
 			const auto& h = value_.hess;
@@ -793,7 +827,7 @@ namespace cpplib {
 				has_prev = true;
 
 				cp.UpdatePos(next_point);
-				cp.UpdateVal(CriticalPoint::CalculateEDinPoint(next_point, psoa, ElectronDensitySplines));
+				cp.UpdateVal(CriticalPoint::CalculateEDinPoint<true>(next_point, psoa, ElectronDensitySplines));
 			}
 			constexpr int max_newton_iterations = 16;
 			constexpr value_type gradient_tolerance_sq = 1e-12;
@@ -801,7 +835,7 @@ namespace cpplib {
 				PointType next_point = cp.NewtonRaphsonPredict();
 				if (next_point.a == cp.pos_.a) break;
 				cp.UpdatePos(next_point);
-				cp.UpdateVal(CriticalPoint::CalculateEDinPoint(next_point, psoa, ElectronDensitySplines));
+				cp.UpdateVal(CriticalPoint::CalculateEDinPoint<true>(next_point, psoa, ElectronDensitySplines));
 			}
 			if (!std::isfinite(cp.value_.val) || !(cp.value_.getGradSq() <= gradient_tolerance_sq))
 				return false;
@@ -820,6 +854,47 @@ namespace cpplib {
 		}
         static bool OptimizePoint(CriticalPoint& cp, const PointsSoA<value_type>& psoa, value_type end_sq) {
             return OptimizePoint(cp, psoa, ElectronDensity::instance().splines(), end_sq);
+        }
+
+        // Each candidate owns its RFO state; the spatial grid and splines are read-only.
+        // Compact only after every task has completed, preserving the original seed order.
+        static void OptimizeCriticalPoints(std::vector<CriticalPoint>& points,
+                const PointsSoA<value_type>& psoa, const std::vector<RadialSpline>& splines,
+                value_type end_sq, voronoi::WorkerPool* pool=nullptr) {
+            std::vector<uint8_t> converged(points.size(), 0);
+            RunFindCPTasks(pool, points.size(), [&](size_t i) {
+                auto& cp = points[i];
+                cp.UpdateVal(CriticalPoint::CalculateEDinPoint<true>(cp.pos_, psoa, splines));
+                converged[i] = OptimizePoint(cp, psoa, splines, end_sq);
+            }, "findcp.optimize");
+            size_t write = 0;
+            for (size_t i=0; i<points.size(); ++i) {
+                if (!converged[i]) continue;
+                if (write != i) points[write] = std::move(points[i]);
+                ++write;
+            }
+            points.erase(points.begin()+write, points.end());
+        }
+
+        // Distinct BCPs can be traced independently. Fixed slots preserve the
+        // legacy BCP order and positive/negative path order, without shared push_back.
+        template<value_type step>
+        static std::vector<std::vector<PointType>> CalculateBondPaths(
+                const std::vector<CriticalPoint>& points, const PointsSoA<value_type>& psoa,
+                const std::vector<RadialSpline>& splines, voronoi::WorkerPool* pool=nullptr) {
+            std::vector<size_t> indices;
+            for (size_t i=0; i<points.size(); ++i)
+                if (points[i].type_ == CriticalPoint::TYPE::B) indices.push_back(i);
+            std::vector<std::vector<PointType>> paths;
+            if (indices.size() > paths.max_size()/2)
+                throw std::length_error("FindCP: too many bond paths");
+            paths.resize(2*indices.size());
+            RunFindCPTasks(pool, indices.size(), [&](size_t i) {
+                auto [positive, negative] = points[indices[i]].CalculatePaths<step>(psoa, splines);
+                paths[2*i] = std::move(positive);
+                paths[2*i+1] = std::move(negative);
+            }, "findcp.paths");
+            return paths;
         }
 
 		static std::string criticalPointsToPDB_fast(const std::vector<CriticalPoint>& cps) {
@@ -911,5 +986,17 @@ namespace cpplib {
 			}
 			cps.resize(write_idx);
 		}
+    private:
+        template<class Fn>
+        static void RunFindCPTasks(voronoi::WorkerPool* pool, size_t n, const Fn& fn,
+                                   std::string_view phase) {
+            struct Scratch {};
+            if (pool) {
+                pool->parallel_for<Scratch>(n, [] { return Scratch{}; },
+                    [&](size_t i, Scratch&) { fn(i); }, phase);
+            } else {
+                for (size_t i=0; i<n; ++i) fn(i);
+            }
+        }
 	};
 }

@@ -44,7 +44,7 @@ struct AnalyticField {
         v.hess.El(0,0)=pi*pi*cx-epsilon*pi*pi*sx*sy;
         v.hess.El(1,1)=-pi*pi/4*cy-epsilon*pi*pi/4*sx*sy;
         v.hess.El(2,2)=-pi*pi/4*std::cos(z);
-        v.hess.El(0,1)=v.hess.El(1,0)=epsilon*pi*pi/2*cx*cy;
+        v.hess.El(0,1)=epsilon*pi*pi/2*cx*cy;
         return v;
     }
 };
@@ -212,7 +212,7 @@ TEST(QtaimDiagnosticsTest, CurvedZeroFluxSurfaceDoesNotRequireHessianEigenNormal
         cpplib::TripleDouble v(4+z/r+(r-1)*(r-1)/2);
         for (int i=0;i<3;++i) {
             v.grad[i]=(i==2 ? 1/r : 0)-z*p[i]/(r*r*r)+(r-1)*p[i]/r;
-            for (int j=0;j<3;++j)
+            for (int j=i;j<3;++j)
                 v.hess.El(i,j)=-((i==2 ? p[j] : 0)+(j==2 ? p[i] : 0)+
                     (i==j ? z : 0))/(r*r*r)+3*z*p[i]*p[j]/std::pow(r,5)+
                     p[i]*p[j]/(r*r)+(r-1)/r*((i==j ? 1. : 0)-p[i]*p[j]/(r*r));

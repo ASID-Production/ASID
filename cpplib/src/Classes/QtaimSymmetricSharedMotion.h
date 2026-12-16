@@ -82,7 +82,7 @@ SharedStageStep advanceSymmetricSharedBasinsOneStep(SharedRepairMesh& mesh,std::
     voronoi::WorkerPool* pool=nullptr,const SharedStageSubstepObserver& observe_substep={}) {
     using namespace symmetric_shared_detail;
     SharedMeshSymmetry symmetry(mesh.cell,centers,operations);
-    const auto images=symmetry.describe(mesh);
+    const auto images=symmetry.describe(mesh,pool);
     symmetry.validateTriangles(mesh,images);
     const SharedMotionOrbits motion(mesh,images,operations);
     return shared_stage_detail::advanceSharedBasins(mesh,centers,field,{spacing,1,true},pool,

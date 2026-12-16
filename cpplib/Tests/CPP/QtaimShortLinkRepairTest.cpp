@@ -313,3 +313,20 @@ TEST(QtaimRepartitionTest, FaceQemMeasuresPlacedCornersAndRetainsContactOnlyVert
     EXPECT_EQ(reduced.positions[unused].a, (SurfacePoint{2., 2., 2.}.a));
     EXPECT_EQ(reduced.memberships[unused], (std::vector<BasinImage>{{1, {}}}));
 }
+
+
+TEST(QtaimJunctionQemTest, ReplacementKeysRejectOppositeOrientationButDistinguishPeriodicImages) {
+    using namespace junction_qem_detail;
+    const auto replacement=[](size_t index, SharedRepairTriangle triangle) {
+        auto ordered=triangle.vertices;
+        std::sort(ordered.begin(),ordered.end());
+        return Replacement{index,triangle,ordered};
+    };
+    const auto first=face(1,2,0,1,2);
+    auto reversed=face(1,2,0,2,1);
+    std::vector<Replacement> replacements{replacement(1,reversed),replacement(0,first)};
+    EXPECT_FALSE(sortDistinctReplacements(replacements));
+    reversed.vertices[1].shift={1,0,0};
+    replacements={replacement(1,reversed),replacement(0,first)};
+    EXPECT_TRUE(sortDistinctReplacements(replacements));
+}
