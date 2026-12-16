@@ -114,31 +114,52 @@ public:
         }
     }
 
-    std::vector<JunctionQemSymmetryOperation> describe(const SharedRepairMesh& mesh) {
+    std::vector<JunctionQemSymmetryOperation> describe(const SharedRepairMesh& mesh,
+        voronoi::WorkerPool* pool=nullptr) {
         if(mesh.positions.empty()||mesh.positions.size()>=invalid_surface_index||
            mesh.memberships.size()!=mesh.positions.size())
             throw std::invalid_argument("QTAIM: invalid shared mesh for symmetry");
         const PeriodicPositions index(mesh.cell,mesh.positions,tolerance);
-        vertex_images_.clear();
         vertex_images_.resize(operations_.size());
-        std::vector<JunctionQemSymmetryOperation> result;
-        for(size_t i=0;i<operations_.size();++i) {
+        for(auto& images:vertex_images_)images.resize(mesh.positions.size());
+
+        constexpr size_t block_size=256;
+        const size_t blocks=1+(mesh.positions.size()-1)/block_size;
+        const size_t tasks=blocks*operations_.size();
+        using Scratch=std::vector<BasinImage>;
+        const auto search=[&](size_t task,Scratch& expected) {
+            const size_t i=task/blocks;
+            const size_t begin=(task%blocks)*block_size;
+            const size_t end=std::min(begin+block_size,mesh.positions.size());
             const auto& op=operations_[i];
             auto& images=vertex_images_[i];
-            images.reserve(mesh.positions.size());
-            std::vector<BasinImage> expected;
-            for(size_t vertex=0;vertex<mesh.positions.size();++vertex) {
+            for(size_t vertex=begin;vertex<end;++vertex) {
                 expected.clear();
                 for(const auto owner:mesh.memberships[vertex])expected.push_back(atomImage(i,owner));
                 std::sort(expected.begin(),expected.end());
-                images.push_back(index.image(op,static_cast<SurfaceIndex>(vertex),[&](auto candidate,LatticeShift shift) {
+                images[vertex]=index.image(op,static_cast<SurfaceIndex>(vertex),[&](auto candidate,LatticeShift shift) {
                     const auto& owners=mesh.memberships[candidate];
                     return expected.size()==owners.size()&&std::equal(expected.begin(),expected.end(),owners.begin(),
                         [&](BasinImage a,BasinImage b){return a.atom==b.atom&&a.shift==add(b.shift,shift);});
-                }));
+                });
             }
-            result.push_back({op.mat,images});
-        }
+        };
+        const auto serial=[&] {
+            Scratch expected;
+            for(size_t task=0;task<tasks;++task)search(task,expected);
+        };
+        if(pool&&pool->size()>1&&tasks>1) {
+            try {
+                pool->parallel_for<Scratch,true>(tasks,[] {return Scratch{};},search,"qtaim.symmetry.images");
+            } catch(const std::invalid_argument&) {
+                // Replay malformed geometry in vertex order to keep the original diagnostic.
+                serial();
+            }
+        } else serial();
+
+        std::vector<JunctionQemSymmetryOperation> result;
+        result.reserve(operations_.size());
+        for(size_t i=0;i<operations_.size();++i)result.push_back({operations_[i].mat,vertex_images_[i]});
         return result;
     }
 
@@ -351,7 +372,7 @@ shared_stage_detail::DensityRefinementReport refineDensity(SharedRepairMesh& mes
     const IndependentMeshOptions limits;
     std::vector<double> density;
     for(size_t round=0;round<=limits.rounds;++round) {
-        const auto operations=symmetry.describe(mesh);
+        const auto operations=symmetry.describe(mesh,pool);
         const Orbit orbits(mesh,operations);
         symmetry.validateTriangles(mesh,operations);
         if(round==limits.rounds)break;
@@ -436,14 +457,14 @@ SymmetricSharedMeshReport prepareSymmetricSharedMesh(SharedRepairMesh& mesh,std:
     if(!(hm>0.)||!(he>0.)||!(mean_density>0.)||!std::isfinite(hm)||!std::isfinite(he)||!std::isfinite(mean_density))
         throw std::invalid_argument("QTAIM: invalid symmetric shared mesh parameters");
     symmetric_shared_detail::SharedMeshSymmetry symmetry(mesh.cell,centers,operations);
-    auto images=symmetry.describe(mesh);
+    auto images=symmetry.describe(mesh,pool);
     symmetry.validateTriangles(mesh,images);
     SymmetricSharedMeshReport result;
     result.faces=face_qem
         ? simplifySymmetricSharedFaces(mesh,hm,hm/2.,images,pool)
         : symmetric_shared_detail::simplifyLocalFaces(mesh,hm,symmetry,images,pool);
     repartition_detail::validateBasins(mesh,centers,hm);
-    images=symmetry.describe(mesh);
+    images=symmetry.describe(mesh,pool);
     symmetry.validateTriangles(mesh,images);
     result.junctions=junction_qem
         ? simplifySymmetricSharedJunctions(mesh,{he},images,pool)

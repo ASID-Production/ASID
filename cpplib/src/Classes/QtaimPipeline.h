@@ -347,7 +347,7 @@ inline CrystalBasinResult calculateCrystalBasinsImpl(const geometry::Cell<double
                 report.junction_seconds=prepared.junctions.qem_seconds;
                 report.junctions=prepared.junctions;
                 symmetric_shared_detail::SharedMeshSymmetry symmetry(mesh.cell,centers,operations);
-                const auto images=symmetry.describe(mesh);
+                const auto images=symmetry.describe(mesh,pool);
                 symmetry.validateTriangles(mesh,images);
                 const symmetric_shared_detail::SharedMotionOrbits motion(mesh,images,operations);
                 movement_started=true;
